@@ -11,14 +11,14 @@
 
 use std::{
     fmt::Write as _,
-    io::{Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom, Write as _},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{json, Value};
 use sha2::Sha256;
-use tokio::{fs::OpenOptions, io::AsyncWriteExt, sync::Mutex};
+use tokio::sync::Mutex;
 
 use crate::auth::{hex, unhex};
 
@@ -43,7 +43,11 @@ pub struct Audit {
 }
 
 struct Writer {
-    file: tokio::fs::File,
+    // A plain file, written in place: appending one line to the page cache
+    // takes microseconds, while tokio::fs sends every write and flush to
+    // its blocking pool, under the lock, which capped the whole proxy at a
+    // few thousand lines a second.
+    file: std::fs::File,
     chain: Option<Chain>,
     /// The file does not end with a newline, so the last line was cut short.
     /// The next line starts on a fresh line.
@@ -97,11 +101,10 @@ impl Audit {
                 next_seq: 0,
             },
         });
-        let file = OpenOptions::new()
+        let file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)
-            .await
             .map_err(|err| format!("cannot open the audit log {path}: {err}"))?;
         Ok(Audit {
             writer: Mutex::new(Writer {
@@ -184,9 +187,7 @@ impl Audit {
         }
         print!("{}", line.trim_start_matches('\n'));
 
-        let written = writer.file.write_all(line.as_bytes()).await;
-        let flushed = writer.file.flush().await;
-        match written.and(flushed) {
+        match writer.file.write_all(line.as_bytes()) {
             Ok(()) => {
                 writer.needs_newline = false;
                 if let (Some(chain), Some(mac)) = (writer.chain.as_mut(), mac) {
