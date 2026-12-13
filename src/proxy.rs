@@ -394,7 +394,29 @@ pub async fn forward(
             let wants_stream = request.get("stream") == Some(&Value::Bool(true));
             (openai::History::from_request(&request), wants_stream)
         }
-        Err(_) => (openai::History::default(), false),
+        Err(_) => {
+            // Under enforcement the run's counts come from this conversation.
+            // A body the agent's client wrote but serde cannot read (a lone
+            // surrogate escape such as "\ud800", which JavaScript writes)
+            // would otherwise reset them to zero, and the loop guard,
+            // budget and three-strikes rules would never fire.
+            let enforcing = config
+                .policy
+                .as_ref()
+                .is_some_and(|policy| policy.mode() == Mode::Enforce);
+            if enforcing && !body.is_empty() && carries_conversation(uri.path()) {
+                let message = "razorwire could not read this request as JSON, so it cannot \
+                               check the run it belongs to. It was not sent on.";
+                state
+                    .record(
+                        Some(request_id),
+                        json!({ "event": "request_refused", "path": uri.path(), "reason": message }),
+                    )
+                    .await;
+                return refuse(StatusCode::BAD_REQUEST, "request_not_inspectable", message);
+            }
+            (openai::History::default(), false)
+        }
     };
 
     let upstream = match state
@@ -505,8 +527,18 @@ pub async fn forward(
             ),
         }
     } else {
-        let bytes = match upstream.bytes().await {
-            Ok(bytes) => bytes,
+        // File and audio content can be large; anything else is read, and a
+        // provider that sends without end must not use up the proxy's memory.
+        let limit = if raw { usize::MAX } else { MAX_STREAM_BYTES };
+        let bytes = match read_capped(upstream, limit).await {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                let reason = "the response is too large to check";
+                return match enforced {
+                    Some(_) => refuse_response(&state, request_id, uri.path(), reason).await,
+                    None => refuse(StatusCode::BAD_GATEWAY, "upstream_too_large", reason),
+                };
+            }
             Err(err) => {
                 let message = format!("upstream response was cut short: {err}");
                 eprintln!("razorwire: {message}");
@@ -1035,26 +1067,47 @@ fn watch_stream(
     upstream: reqwest::Response,
     permit: OwnedSemaphorePermit,
 ) -> Body {
+    // The stream is passed on whatever its size, but read on the side only
+    // up to the same cap as a checked one, so it cannot use up memory.
     let stream = stream::unfold(
-        Some((upstream, StreamCapture::default(), history, permit)),
+        Some((
+            upstream,
+            Some(StreamCapture::default()),
+            0usize,
+            history,
+            permit,
+        )),
         move |progress| {
             let state = state.clone();
             let agent = agent.clone();
             let policy = policy.clone();
             async move {
-                let (mut upstream, mut capture, history, permit) = progress?;
+                let (mut upstream, mut capture, mut read, history, permit) = progress?;
                 match upstream.chunk().await {
                     Ok(Some(chunk)) => {
-                        capture.feed(&chunk);
-                        Some((Ok(chunk), Some((upstream, capture, history, permit))))
+                        read = read.saturating_add(chunk.len());
+                        if read > MAX_STREAM_BYTES && capture.take().is_some() {
+                            let event = json!({
+                                "event": "capture_truncated",
+                                "reason": "the streamed response is too large to read on the side; its tool calls are not in this log",
+                            });
+                            state.record(Some(request_id), event).await;
+                        }
+                        if let Some(capture) = capture.as_mut() {
+                            capture.feed(&chunk);
+                        }
+                        Some((Ok(chunk), Some((upstream, capture, read, history, permit))))
                     }
                     Ok(None) => {
-                        let mut reply = match capture.finish() {
-                            Captured::Chat(completion) => completion,
-                            Captured::Responses { response, .. } => response,
-                            Captured::Unreadable(_)
-                            | Captured::ProviderError(_)
-                            | Captured::Nothing => return None,
+                        let mut reply = match capture.map(StreamCapture::finish) {
+                            None => return None,
+                            Some(captured) => match captured {
+                                Captured::Chat(completion) => completion,
+                                Captured::Responses { response, .. } => response,
+                                Captured::Unreadable(_)
+                                | Captured::ProviderError(_)
+                                | Captured::Nothing => return None,
+                            },
                         };
                         let inspection = openai::inspect_response(
                             &mut reply,
@@ -1073,6 +1126,27 @@ fn watch_stream(
         },
     );
     Body::from_stream(stream)
+}
+
+/// The whole body, or nothing if it grows past `limit` bytes.
+async fn read_capped(
+    mut upstream: reqwest::Response,
+    limit: usize,
+) -> Result<Option<Bytes>, reqwest::Error> {
+    if upstream
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Ok(None);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = upstream.chunk().await? {
+        if body.len().saturating_add(chunk.len()) > limit {
+            return Ok(None);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Some(Bytes::from(body)))
 }
 
 /// Record that a response was withheld and build the error the agent gets.
@@ -1122,6 +1196,12 @@ fn is_encoded(headers: &HeaderMap) -> bool {
 /// a model's reply: file and media content, speech, and transcripts. Under
 /// enforcement these may come back in any form; every other reply must be
 /// one Razorwire can read.
+/// Endpoints whose request carries the conversation a run is counted from.
+fn carries_conversation(path: &str) -> bool {
+    let path = path.trim_end_matches('/').to_ascii_lowercase();
+    path.ends_with("/chat/completions") || path.ends_with("/responses")
+}
+
 fn raw_reply_path(path: &str) -> bool {
     let path = path.trim_end_matches('/').to_ascii_lowercase();
     [
