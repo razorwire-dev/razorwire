@@ -50,10 +50,15 @@ def openai_client(
     Other keyword arguments go to `openai.OpenAI`.
     """
     try:
-        from openai import OpenAI
+        from openai import DefaultHttpxClient, OpenAI
     except ImportError:
         raise ImportError("openai_client() needs the openai package: pip install openai") from None
-    return OpenAI(**client_arguments(url, key, agent, allow_plain_http, kwargs))
+    arguments = client_arguments(url, key, agent, allow_plain_http, kwargs)
+    if arguments["base_url"].startswith("http://") and "http_client" not in arguments:
+        # Over plain http, an HTTP_PROXY setting would carry the agent's key,
+        # unencrypted, through the proxy. Talk to Razorwire directly.
+        arguments["http_client"] = DefaultHttpxClient(trust_env=False)
+    return OpenAI(**arguments)
 
 
 def async_openai_client(
@@ -66,10 +71,13 @@ def async_openai_client(
 ) -> Any:
     """The same as `openai_client()`, for `openai.AsyncOpenAI`."""
     try:
-        from openai import AsyncOpenAI
+        from openai import AsyncOpenAI, DefaultAsyncHttpxClient
     except ImportError:
         raise ImportError("async_openai_client() needs the openai package: pip install openai") from None
-    return AsyncOpenAI(**client_arguments(url, key, agent, allow_plain_http, kwargs))
+    arguments = client_arguments(url, key, agent, allow_plain_http, kwargs)
+    if arguments["base_url"].startswith("http://") and "http_client" not in arguments:
+        arguments["http_client"] = DefaultAsyncHttpxClient(trust_env=False)
+    return AsyncOpenAI(**arguments)
 
 
 def client_arguments(

@@ -477,6 +477,11 @@ impl Client {
         let mut http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none());
+        if url.scheme() == "http" {
+            // Plain http goes only to this machine; an HTTP_PROXY setting
+            // must not carry the admin key, unencrypted, anywhere else.
+            http = http.no_proxy();
+        }
         // A self-signed certificate is trusted only when named here.
         if let Some(path) = std::env::var("RAZORWIRE_CA_CERT")
             .ok()

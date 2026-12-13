@@ -165,12 +165,23 @@ impl AppState {
         executor: Option<Executor>,
         alerts: Option<Arc<Alerts>>,
     ) -> Result<AppState, String> {
-        let client = reqwest::Client::builder()
+        let mut client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(UPSTREAM_READ_TIMEOUT)
             // A redirect is passed back to the agent, never followed with the
             // provider key attached.
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(reqwest::redirect::Policy::none());
+        let plain_http = settings
+            .upstream
+            .get(..7)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"));
+        if plain_http {
+            // Plain http is only allowed to this machine. An HTTP_PROXY
+            // setting would send the provider key, in the clear, through
+            // the proxy instead.
+            client = client.no_proxy();
+        }
+        let client = client
             .build()
             .map_err(|err| format!("cannot build the HTTP client: {err}"))?;
         Ok(AppState {

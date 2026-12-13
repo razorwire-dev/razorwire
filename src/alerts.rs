@@ -320,11 +320,16 @@ impl Target {
             Some("hide") => false,
             Some(_) => return Err("ALERT_ARGUMENTS must be `show` or `hide`".into()),
         };
-        let http = reqwest::Client::builder()
+        let mut http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(TIMEOUT)
             // An alert is never sent anywhere but the configured address.
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(reqwest::redirect::Policy::none());
+        if url.scheme() == "http" {
+            // Plain http is only allowed to this machine.
+            http = http.no_proxy();
+        }
+        let http = http
             .build()
             .map_err(|err| format!("cannot build the HTTP client: {err}"))?;
         let shown = match url.port() {
