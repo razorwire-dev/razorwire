@@ -1,0 +1,52 @@
+# Tests every push and pull request on Linux, macOS and Windows, so a change
+# that breaks one platform shows up before a release, not at tag time.
+#
+# The repository is public, so these runs use no paid Actions minutes.
+
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: Rust tests
+        run: cargo +stable test --locked
+      - name: Build the binary for the SDK's end-to-end tests
+        run: cargo +stable build --locked
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Python SDK tests, end to end against the binary
+        run: |
+          python -m pip install -e "./sdk/python[test]"
+          cd sdk/python && python -m pytest -q
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check dependencies for security advisories
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit
