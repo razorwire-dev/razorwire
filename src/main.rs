@@ -332,6 +332,12 @@ async fn serve() -> Result<(), String> {
         .map_err(|err| format!("cannot listen on {listen}: {err}"))?;
     let served = match tls {
         None => {
+            // Streamed replies go out event by event. Without TCP_NODELAY,
+            // Nagle's algorithm holds each small write back until the client
+            // acknowledges the last one, which costs about 40 ms a reply.
+            let listener = listener.tap_io(|tcp| {
+                let _ = tcp.set_nodelay(true);
+            });
             axum::serve(
                 listener,
                 app.into_make_service_with_connect_info::<SocketAddr>(),

@@ -85,6 +85,9 @@ impl TlsListener {
                         continue;
                     }
                 };
+                // Streamed events are small writes; send each one at once
+                // instead of waiting on Nagle's algorithm.
+                let _ = stream.set_nodelay(true);
                 let Ok(permit) = handshakes.clone().try_acquire_owned() else {
                     continue; // dropping the stream closes it
                 };
