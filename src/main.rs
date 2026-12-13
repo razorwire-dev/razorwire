@@ -638,7 +638,7 @@ fn verify_log(args: &[String]) -> Result<(), String> {
 
     if report.unsigned_prefix > 0 {
         println!(
-            "{} line{} at the start {} written before signing was turned on, and cannot be checked.",
+            "{} line{} at the start {} written before signing was turned on, and cannot be checked. Razorwire does not restore parked calls or undo anything from them.",
             report.unsigned_prefix,
             if report.unsigned_prefix == 1 { "" } else { "s" },
             if report.unsigned_prefix == 1 { "was" } else { "were" },

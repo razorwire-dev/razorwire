@@ -144,16 +144,24 @@ impl Audit {
                 Err(err) => return Err(format!("cannot read the audit log {path}: {err}")),
             }
         };
+        // With a key, lines before the first signed one cannot be checked:
+        // anyone who can write the file could have put them there. They are
+        // left out, so a forged parked call or tool call at the top of the
+        // log is never restored or undone.
+        let mut unchecked = 0;
         if let Some(key) = &self.key {
-            if let Some((line, reason)) = verify(&bytes, key).broken {
+            let report = verify(&bytes, key);
+            if let Some((line, reason)) = report.broken {
                 return Err(format!(
                     "the audit log {path} fails its check at line {line}: {reason}. \
                      Nothing is read from a log that may have been changed; `razorwire verify-log` shows the same"
                 ));
             }
+            unchecked = report.unsigned_prefix;
         }
         Ok(bytes
             .split(|&b| b == b'\n')
+            .skip(unchecked)
             .filter_map(|line| {
                 let line = line.strip_suffix(b"\r").unwrap_or(line);
                 serde_json::from_slice::<Value>(line).ok()
@@ -523,6 +531,32 @@ mod tests {
         assert_eq!(report.unsigned_prefix, 1);
         assert_eq!(report.signed, 2);
         assert_eq!(report.broken, None);
+    }
+
+    #[tokio::test]
+    async fn unsigned_lines_before_the_chain_are_not_read_back() {
+        let path = temp_log("forged-prefix");
+        write_events(&path, Some(KEY.to_vec()), &["real"]).await;
+        // Someone who can write the file puts a parked call at the top.
+        let mut forged = lines(&path);
+        forged.insert(
+            0,
+            r#"{"event":"approval_parked","approval_id":"apr_forged","tool":"stripe_refund","arguments":{"amount":999999}}"#.into(),
+        );
+        rewrite(&path, &forged);
+
+        let audit = Audit::open(&path, Some(KEY.to_vec())).await.unwrap();
+        let events = audit.events().await.unwrap();
+        assert!(events
+            .iter()
+            .all(|event| event["event"] != "approval_parked"));
+        assert!(events.iter().any(|event| event["event"] == "real"));
+
+        // Without a key nothing can be checked, and every line is read.
+        let plain = temp_log("plain-prefix");
+        write_events(&plain, None, &["old", "new"]).await;
+        let audit = Audit::open(&plain, None).await.unwrap();
+        assert_eq!(audit.events().await.unwrap().len(), 2);
     }
 
     #[tokio::test]
