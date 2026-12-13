@@ -113,6 +113,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             job = json.loads(body)
             job_id, tool, arguments = job["id"], job["tool"], job["arguments"]
+            # Alerts are signed the same way; only carry out real jobs.
+            if job["kind"] not in ("call", "undo"):
+                raise ValueError(job["kind"])
         except (ValueError, KeyError, TypeError):
             return self.answer(400, {"error": "not a Razorwire request"})
         with LOCK:

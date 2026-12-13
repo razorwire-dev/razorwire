@@ -57,6 +57,19 @@ def test_unsigned_or_bad_jobs_are_refused():
     assert calls == []
 
 
+def test_a_signed_alert_is_not_a_job():
+    # A held call's JSON alert names a tool and its arguments, signed the
+    # same way. If ALERT_KEY were EXECUTOR_KEY, a receiver could replay it.
+    executor, calls = make()
+    alert = json.dumps(
+        {"kind": "held", "id": "apr_0123456789abcdef01234567", "tool": "close_ticket", "arguments": {"id": 812}}
+    ).encode()
+    assert executor.handle(alert, signed(alert))[0] == 400
+    untyped = json.dumps({"id": "und_1", "tool": "close_ticket", "arguments": {"id": 812}}).encode()
+    assert executor.handle(untyped, signed(untyped))[0] == 400
+    assert calls == []
+
+
 def test_a_failed_action_can_be_tried_again():
     executor = Executor(KEY)
     attempts = []

@@ -73,6 +73,10 @@ class Job:
             raise ValueError("a job needs an id and a tool")
         if "arguments" not in raw:
             raise ValueError("a job needs arguments")
+        # Alerts are signed the same way and can carry a tool and arguments;
+        # only Razorwire's own jobs are carried out.
+        if raw.get("kind") not in ("call", "undo"):
+            raise ValueError("a job's kind must be call or undo")
         return cls(
             kind=str(raw.get("kind") or ""),
             id=job_id,

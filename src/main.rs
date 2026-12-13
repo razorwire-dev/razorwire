@@ -189,6 +189,23 @@ async fn serve() -> Result<(), String> {
         (None, None) => None,
         _ => return Err("set both EXECUTOR_URL and EXECUTOR_KEY, or neither".into()),
     };
+    if executor.is_some() && audit_key.is_none() {
+        // Parked calls and rollback act on what the audit log says. Without
+        // a key, anyone who can write the file could make the executor act.
+        return Err(
+            "EXECUTOR_URL needs AUDIT_KEY: parked calls and undos are read from the audit log, \
+                    and only a signed log shows if it was changed. Run `razorwire new-audit-key`"
+                .into(),
+        );
+    }
+    if let (Some(alert_key), Some(executor_key)) = (setting("ALERT_KEY"), setting("EXECUTOR_KEY")) {
+        // Alerts and executor requests are signed the same way, and a held
+        // alert carries a tool and its arguments: whoever receives alerts
+        // could replay one to the executor.
+        if alert_key.trim().eq_ignore_ascii_case(executor_key.trim()) {
+            return Err("ALERT_KEY must not be the same as EXECUTOR_KEY. Make a new one with `razorwire new-audit-key`".into());
+        }
+    }
     let alert_target = alerts::Target::from_settings(setting)?;
 
     let audit = Arc::new(Audit::open(&audit_path, audit_key).await?);
