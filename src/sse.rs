@@ -15,7 +15,7 @@
 //! again from what was read, so no client can find in it something the
 //! check did not see.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde_json::{json, Map, Value};
 
@@ -265,6 +265,11 @@ impl StreamCapture {
             return Captured::ProviderError(error);
         }
         if self.saw_chat {
+            if self.chat.calls > MAX_STREAMED_TOOL_CALLS {
+                return Captured::Unreadable(
+                    "the stream carried more tool calls than can be checked",
+                );
+            }
             return Captured::Chat(self.chat.into_completion());
         }
         Captured::Nothing
@@ -527,19 +532,29 @@ struct ChatAccumulator {
     head: Map<String, Value>,
     usage: Option<Value>,
     choices: BTreeMap<u64, ChoiceAccumulator>,
+    /// Tool calls started so far, in every choice.
+    calls: usize,
 }
+
+/// More tool calls than this in one streamed reply make it unreadable, and
+/// under enforcement it is refused. No real reply comes near it, and each
+/// call costs an audit line and a policy check.
+pub const MAX_STREAMED_TOOL_CALLS: usize = 4096;
 
 #[derive(Default)]
 struct ChoiceAccumulator {
     content: String,
     tool_calls: Vec<ToolCallAccumulator>,
+    /// Where each call sits in `tool_calls`, by index and by id, so a
+    /// fragment finds its call at once instead of searching them all.
+    by_index: HashMap<u64, usize>,
+    by_id: HashMap<String, usize>,
     function_call: Option<(String, String)>,
     finish_reason: Value,
 }
 
 #[derive(Default)]
 struct ToolCallAccumulator {
-    index: Option<u64>,
     id: String,
     kind: String,
     name: String,
@@ -572,7 +587,9 @@ impl ChatAccumulator {
                 entry.content.push_str(text);
             }
             for call in array(delta, "tool_calls") {
-                entry.add_tool_call(call);
+                if entry.add_tool_call(call) {
+                    self.calls = self.calls.saturating_add(1);
+                }
             }
             if delta["function_call"].is_object() {
                 let (name, arguments) = entry.function_call.get_or_insert_with(Default::default);
@@ -622,32 +639,37 @@ impl ChatAccumulator {
 }
 
 impl ChoiceAccumulator {
-    /// Merge one tool-call fragment into the call it belongs to.
-    fn add_tool_call(&mut self, fragment: &Value) {
+    /// Merge one tool-call fragment into the call it belongs to. True when
+    /// the fragment started a new call.
+    fn add_tool_call(&mut self, fragment: &Value) -> bool {
         let index = fragment["index"].as_u64();
         let id = fragment["id"].as_str().filter(|id| !id.is_empty());
 
         // Providers identify the call by `index`. A few omit it, so fall back
         // to the id, and failing that to the call most recently started.
-        let position = match (index, id) {
-            (Some(index), _) => self
-                .tool_calls
-                .iter()
-                .position(|call| call.index == Some(index)),
-            (None, Some(id)) => self.tool_calls.iter().position(|call| call.id == id),
+        let found = match (index, id) {
+            (Some(index), _) => self.by_index.get(&index).copied(),
+            (None, Some(id)) => self.by_id.get(id).copied(),
             (None, None) => self.tool_calls.len().checked_sub(1),
         };
-        let position = position.unwrap_or_else(|| {
-            self.tool_calls.push(ToolCallAccumulator {
-                index,
-                ..Default::default()
-            });
-            self.tool_calls.len() - 1
+        let started = found.is_none();
+        let position = found.unwrap_or_else(|| {
+            self.tool_calls.push(ToolCallAccumulator::default());
+            let position = self.tool_calls.len() - 1;
+            if let Some(index) = index {
+                self.by_index.insert(index, position);
+            }
+            position
         });
         let call = &mut self.tool_calls[position];
 
         if call.id.is_empty() {
             call.id = id.unwrap_or("").to_string();
+            if !call.id.is_empty() {
+                // The first call to carry an id is the one it names.
+                let first = self.by_id.entry(call.id.clone()).or_insert(position);
+                *first = (*first).min(position);
+            }
         }
         if let Some(kind) = fragment["type"].as_str() {
             call.kind = kind.to_string();
@@ -664,6 +686,7 @@ impl ChoiceAccumulator {
             call.arguments
                 .push_str(fragment["function"]["arguments"].as_str().unwrap_or(""));
         }
+        started
     }
 }
 
@@ -1159,6 +1182,40 @@ mod tests {
         assert!(completion["choices"][0]["message"]
             .get("tool_calls")
             .is_none());
+    }
+
+    #[test]
+    fn many_tool_calls_are_read_quickly_and_too_many_are_refused() {
+        let stream_of = |calls: usize| {
+            let fragments: Vec<Value> = (0..calls)
+                .map(|index| json!({ "index": index, "id": format!("c{index}"), "type": "function", "function": { "name": "read_file", "arguments": "{}" } }))
+                .collect();
+            let chunk = chat_chunk(json!({ "tool_calls": fragments }), Value::Null);
+            format!("data: {chunk}\n\ndata: [DONE]\n\n")
+        };
+
+        let started = std::time::Instant::now();
+        match capture(&stream_of(MAX_STREAMED_TOOL_CALLS)) {
+            Captured::Chat(completion) => {
+                let calls = completion["choices"][0]["message"]["tool_calls"]
+                    .as_array()
+                    .unwrap();
+                assert_eq!(calls.len(), MAX_STREAMED_TOOL_CALLS);
+            }
+            other => panic!("{other:?}"),
+        }
+        // Finding each fragment's call used to search every earlier call:
+        // 80,000 calls took 9 seconds of CPU on the async runtime, in a
+        // release build. The bound is loose for slow debug builds in CI.
+        assert!(matches!(
+            capture(&stream_of(80_000)),
+            Captured::Unreadable(_)
+        ));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
