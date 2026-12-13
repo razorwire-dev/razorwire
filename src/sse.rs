@@ -80,8 +80,10 @@ struct EventReader {
     lines: Lines,
     /// `event:` of the event being read.
     name: Option<String>,
-    /// `data:` lines of the event being read.
-    data: Vec<String>,
+    /// `data:` lines of the event being read, joined with newlines as they
+    /// arrive. One string per line cost about eight times the stream's own
+    /// size for a stream of short lines.
+    data: Option<String>,
     /// A line of the event being read has arrived.
     started: bool,
 }
@@ -115,7 +117,16 @@ impl EventReader {
             None => (line, &[][..]),
         };
         match field {
-            b"data" => self.data.push(String::from_utf8_lossy(value).into_owned()),
+            b"data" => {
+                let value = String::from_utf8_lossy(value);
+                match self.data.as_mut() {
+                    Some(data) => {
+                        data.push('\n');
+                        data.push_str(&value);
+                    }
+                    None => self.data = Some(value.into_owned()),
+                }
+            }
             b"event" => self.name = Some(String::from_utf8_lossy(value).into_owned()),
             // `id`, `retry` and unknown fields carry nothing used here, and
             // are never passed on.
@@ -128,8 +139,7 @@ impl EventReader {
         if !std::mem::take(&mut self.started) {
             return;
         }
-        let data = (!self.data.is_empty()).then(|| self.data.join("\n"));
-        self.data.clear();
+        let data = self.data.take();
         events.push(SseEvent { name, data });
     }
 
