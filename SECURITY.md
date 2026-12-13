@@ -18,7 +18,9 @@ and to make tampering visible.
 | The provider, or something between it and the proxy, fakes Razorwire's answers | Headers starting with `x-razorwire-` from the provider are dropped. Razorwire never follows a redirect, so the provider key cannot be sent on to another host. Under enforcement a redirect is not passed back either, since OpenAI's SDKs follow redirects and the agent would fetch an unchecked reply elsewhere; only file and audio content may be redirected. The provider must be reached over https unless it runs on this machine. |
 | Someone edits the audit log to hide what happened | With `AUDIT_KEY`, every line carries an HMAC that also covers the line before it. `razorwire verify-log` finds the first line that was edited, added, removed or moved. |
 | Text from the model tries to trick the operator's terminal | Control characters and Unicode direction marks are escaped in log lines and in `razorwire approvals`. Reasons typed by an approver are cleaned the same way. |
-| A flood of requests | Request bodies are capped at 32 MB (16 KB on the admin API). At most 512 requests run at once; more get 503. At most 256 calls wait for approval at once. Failed key checks are logged at most 20 times a minute. A provider that goes silent for 10 minutes is given up on. |
+| A reply that carries one tool for the check and another for the client | A chat tool call is read by its `type`, as OpenAI's SDKs read it. One that carries both a `function` and a `custom` object, or a type that does not match its object, has no name and is blocked. |
+| A request the check cannot read | Under enforcement, a chat or responses request that is not valid JSON is refused, since the run's counts (loop guard, budget, three strikes) come from it. |
+| A flood of requests | Request bodies are capped at 32 MB (16 KB on the admin API), and so are replies other than file and audio content. A streamed reply with more than 4,096 tool calls cannot be checked and is refused. At most 512 requests run at once; more get 503. At most 256 calls wait for approval at once. Failed key checks are logged at most 20 times a minute. A provider that goes silent for 10 minutes is given up on. |
 | The admin key crosses a network in the clear | The admin commands refuse a plain-http `RAZORWIRE_URL` unless it points at this machine. With `TLS_CERT` and `TLS_KEY`, Razorwire serves https itself (TLS 1.2 or later). A slow TLS handshake is cut off after 10 seconds, and at most 256 run at once. |
 | A bad config silently turns protection off | A policy, keys file, audit key, certificate, executor or alert setting that is missing or invalid stops the proxy from starting. A reload that finds an invalid file changes nothing. |
 | A reply that the agent's client reads differently from the check | Under enforcement the agent never gets the provider's own bytes. A stream is split into lines at CRLF, LF or a lone CR, the way the SSE standard and the OpenAI SDK split it, and every event, like every non-streamed reply, is written out again from what was checked. An odd line break, a duplicate key or a stray field cannot carry a tool call past the check. The provider's labels are not trusted: a reply to a request that asked for a stream is read as a stream whatever its `Content-Type`, and a successful reply that cannot be read, or that is compressed, is refused whatever it claims to be, since OpenAI's SDKs read it anyway. Only file and audio content endpoints may answer with bytes that are not JSON. |
@@ -76,9 +78,11 @@ and to make tampering visible.
   Treat an alert as a reason to look, and check `razorwire approvals`
   before approving.
 - **Tool calls that never pass through it.** Tools the agent runs without
-  asking the model, tools the provider runs itself (web search, code
-  interpreter), and the Responses API's computer and shell calls are not
-  checked.
+  asking the model, and tools the provider runs itself (web search, code
+  interpreter, remote MCP), are not checked. The Responses API's built-in
+  tools that the agent's own client carries out are checked as tools named
+  `apply_patch`, `shell`, `local_shell` and `computer`, with the whole
+  item as `args`; under `default: allow` they pass unless a rule matches.
 - **An agent that can still reach the provider.** Holding the provider key
   stops an agent from using it, but the network should also stop the agent's
   machine from reaching the provider at all.

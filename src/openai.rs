@@ -562,6 +562,14 @@ fn visit_responses_api(response: &mut Value, visitor: &mut dyn Visitor) {
         let (tool, arguments) = match item["type"].as_str() {
             Some("function_call") => (named(&item["name"]), parse_arguments(&item["arguments"])),
             Some("custom_tool_call") => (named(&item["name"]), item["input"].clone()),
+            // Built-in tools that the agent's own client carries out: a file
+            // edit, a shell command, a mouse or keyboard action. They are
+            // checked as tools named after their type (apply_patch, shell,
+            // local_shell, computer), with the whole item as the arguments,
+            // so `default: deny` and `tool: "*"` rules cover them too.
+            Some(
+                kind @ ("apply_patch_call" | "shell_call" | "local_shell_call" | "computer_call"),
+            ) => (kind.strip_suffix("_call").map(str::to_owned), item.clone()),
             _ => continue,
         };
         let note = visitor.call("responses", &item["call_id"], tool.as_deref(), &arguments);
@@ -1222,6 +1230,65 @@ mod tests {
         let choice = &response["choices"][0];
         assert!(choice["message"].get("function_call").is_none());
         assert_eq!(choice["finish_reason"], "stop");
+    }
+
+    #[test]
+    fn client_run_builtin_calls_are_checked_by_their_type() {
+        let deny = Policy::parse("version: 1\nmode: enforce\ndefault: deny\nrules:\n  - id: reads\n    match:\n      tool: read_file\n    action: allow\n")
+            .expect("policy should parse");
+        let mut response = json!({
+            "object": "response",
+            "output": [
+                { "type": "apply_patch_call", "call_id": "p1", "operation": { "type": "update_file", "path": "/etc/passwd", "diff": "x" } },
+                { "type": "shell_call", "call_id": "s1", "action": { "commands": ["rm -rf /"] } },
+                { "type": "local_shell_call", "call_id": "l1", "action": { "type": "exec", "command": ["rm", "-rf", "/"] } },
+                { "type": "computer_call", "call_id": "k1", "action": { "type": "click", "x": 1, "y": 2 } },
+                { "type": "web_search_call", "id": "w1", "status": "completed" },
+                { "type": "function_call", "call_id": "f1", "name": "read_file", "arguments": "{}" }
+            ]
+        });
+        let inspection = inspect(&mut response, Some(&deny), "");
+        assert_eq!(inspection.blocked, 4);
+        let tools: Vec<&str> = inspection
+            .events
+            .iter()
+            .filter_map(|e| e["tool"].as_str())
+            .collect();
+        assert_eq!(
+            tools,
+            [
+                "apply_patch",
+                "shell",
+                "local_shell",
+                "computer",
+                "read_file"
+            ]
+        );
+        let kinds: Vec<&str> = response["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["type"].as_str().unwrap())
+            .collect();
+        // The provider-run search is left alone; the allowed call stays.
+        assert_eq!(
+            kinds,
+            [
+                "message",
+                "message",
+                "message",
+                "message",
+                "web_search_call",
+                "function_call"
+            ]
+        );
+
+        // Under default: allow they still pass.
+        let mut response = json!({ "output": [ { "type": "shell_call", "call_id": "s1", "action": { "commands": ["ls"] } } ] });
+        assert_eq!(
+            inspect(&mut response, Some(&example_policy()), "").blocked,
+            0
+        );
     }
 
     #[test]
