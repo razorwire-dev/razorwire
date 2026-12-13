@@ -327,6 +327,12 @@ impl Approvals {
     }
 }
 
+/// Take a call out of the waiting list. The lock is released before this
+/// returns, so it is never held across an await.
+fn take(approvals: &Approvals, id: &str) -> Option<Pending> {
+    approvals.pending().remove(id)
+}
+
 /// One held call. Dropping it before a decision arrives withdraws the call.
 pub struct Ticket<'a> {
     pub id: String,
@@ -339,20 +345,35 @@ impl Ticket<'_> {
     pub async fn wait(mut self, timeout: Duration) -> Outcome {
         // The receiver stays in the ticket while it waits, so a request that
         // is dropped mid-wait still counts as waiting and is withdrawn.
+        let mut taken = None;
+        let approvals = self.approvals;
+        let id = self.id.clone();
         let outcome = match self.wait.as_mut() {
             None => Outcome::Expired,
             Some(wait) => match tokio::time::timeout(timeout, &mut *wait).await {
                 Ok(Ok(verdict)) => Outcome::Decided(verdict),
                 Ok(Err(_)) => Outcome::Expired,
-                // A decision may have come in just as time ran out.
-                Err(_) => match wait.try_recv() {
-                    Ok(verdict) => Outcome::Decided(verdict),
-                    Err(_) => Outcome::Expired,
+                // Time ran out. Take the call out first, so no decision can
+                // land after it is given up on. If an admin took it out
+                // first, their decision is on its way: wait for it, or the
+                // admin would be told it was approved while it expired.
+                Err(_) => match take(approvals, &id) {
+                    Some(pending) => {
+                        taken = Some(pending);
+                        match wait.try_recv() {
+                            Ok(verdict) => Outcome::Decided(verdict),
+                            Err(_) => Outcome::Expired,
+                        }
+                    }
+                    None => match (&mut *wait).await {
+                        Ok(verdict) => Outcome::Decided(verdict),
+                        Err(_) => Outcome::Expired,
+                    },
                 },
             },
         };
         self.wait = None;
-        let left = self.approvals.pending().remove(&self.id);
+        let left = taken.or_else(|| self.approvals.pending().remove(&self.id));
         match (outcome, left) {
             (Outcome::Expired, Some(pending)) => {
                 let summary = pending.summary.clone();
