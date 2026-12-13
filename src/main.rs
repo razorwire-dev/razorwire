@@ -395,12 +395,27 @@ fn read_keys_file(path: &str) -> Result<String, String> {
     }
 }
 
+/// Options that create a file only its owner can read and write, on Unix.
+/// On Windows a new file takes its folder's access list; keep Razorwire's
+/// files in a folder the agent's user cannot open.
+pub fn private_file(options: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+}
+
 /// Replace a file in one step, so a crash never leaves it half written. The
 /// new file keeps the old one's permissions.
 fn replace_file(path: &str, text: &str) -> Result<(), String> {
     let temporary = format!("{path}.tmp-{}", process::id());
     let write = || -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&temporary)?;
+        // create_new: never follow a link or reuse a file someone else put
+        // at this predictable name.
+        let mut file = private_file(std::fs::OpenOptions::new().write(true).create_new(true))
+            .open(&temporary)?;
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
         if let Ok(metadata) = std::fs::metadata(path) {
@@ -507,9 +522,7 @@ async fn new_key(args: &[String]) -> Result<(), String> {
     }
     addition.push_str(&auth::key_line(role, name, &key));
     addition.push('\n');
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
+    private_file(std::fs::OpenOptions::new().create(true).append(true))
         .open(&path)
         .and_then(|mut file| file.write_all(addition.as_bytes()))
         .map_err(|err| format!("cannot write keys file {path}: {err}"))?;

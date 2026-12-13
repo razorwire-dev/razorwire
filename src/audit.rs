@@ -101,9 +101,9 @@ impl Audit {
                 next_seq: 0,
             },
         });
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
+        // Tool arguments and results can hold customer data: a new log is
+        // readable by its owner only, on Unix.
+        let file = crate::private_file(std::fs::OpenOptions::new().create(true).append(true))
             .open(path)
             .map_err(|err| format!("cannot open the audit log {path}: {err}"))?;
         Ok(Audit {
@@ -557,6 +557,17 @@ mod tests {
         write_events(&plain, None, &["old", "new"]).await;
         let audit = Audit::open(&plain, None).await.unwrap();
         assert_eq!(audit.events().await.unwrap().len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_new_log_is_readable_by_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_log("mode");
+        let _ = std::fs::remove_file(&path);
+        write_events(&path, None, &["one"]).await;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[tokio::test]
