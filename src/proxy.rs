@@ -35,6 +35,7 @@ use crate::{
     audit::{now_ms, Audit},
     auth::{self, Keys, Role},
     executor::Executor,
+    limits::{Limits, Refusal},
     openai,
     policy::{Mode, Policy},
     sse::{self, Captured, StreamCapture},
@@ -155,6 +156,7 @@ pub struct AppState {
     next_request_id: AtomicU64,
     in_flight: Arc<Semaphore>,
     failures: StdMutex<FailureWindow>,
+    limits: Arc<Limits>,
 }
 
 impl AppState {
@@ -164,6 +166,7 @@ impl AppState {
         audit: Arc<Audit>,
         executor: Option<Executor>,
         alerts: Option<Arc<Alerts>>,
+        limits: Arc<Limits>,
     ) -> Result<AppState, String> {
         let mut client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
@@ -202,6 +205,7 @@ impl AppState {
             next_request_id: AtomicU64::new(1),
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
             failures: StdMutex::new(FailureWindow::default()),
+            limits,
         })
     }
 
@@ -348,7 +352,7 @@ pub async fn forward(
     method: Method,
     uri: Uri,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
     let request_id = state.next_request_id.fetch_add(1, Ordering::Relaxed);
     if is_own_path(uri.path()) {
@@ -365,13 +369,65 @@ pub async fn forward(
         Ok(agent) => agent,
         Err(refusal) => return *refusal,
     };
+    // One client cannot take every slot, or more than its share a minute.
+    // An agent with a key is one client wherever it connects from; with no
+    // agent keys the proxy only listens on this machine, where every agent
+    // shares one address, so no per-client limit applies there.
+    let client = if config.keys.count(Role::Agent) > 0 {
+        Some(format!("agent:{agent}"))
+    } else if !peer.ip().is_loopback() {
+        Some(format!("ip:{}", peer.ip()))
+    } else {
+        None
+    };
+    let _client_slot = match client.map(|client| state.limits.request(&client)) {
+        None => None,
+        Some(Ok(slot)) => Some(slot),
+        Some(Err(refusal)) => return refuse_client(refusal),
+    };
     let Ok(permit) = state.in_flight.clone().try_acquire_owned() else {
-        return refuse(
+        let mut response = refuse(
             StatusCode::SERVICE_UNAVAILABLE,
             "busy",
             "Razorwire is handling too many requests at once. Try again shortly.",
         );
+        response
+            .headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+        return response;
     };
+    // The body is read only now, once the client is known and has a slot,
+    // and only while the memory set aside for bodies has room: a crowd of
+    // clients sending large bodies slowly cannot fill memory.
+    let length = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok());
+    if length.is_some_and(|length| length > MAX_BODY_BYTES as u64) {
+        return refuse(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request_too_large",
+            "The request body is larger than Razorwire accepts.",
+        );
+    }
+    let Some(body_room) = state.limits.body(length, MAX_BODY_BYTES) else {
+        return refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "busy",
+            "Razorwire is reading too many request bodies at once. Try again shortly.",
+        );
+    };
+    let body = match axum::body::to_bytes(body, MAX_BODY_BYTES).await {
+        Ok(body) => body,
+        Err(_) => {
+            return refuse(
+                StatusCode::BAD_REQUEST,
+                "request_unreadable",
+                "The request body was cut short or is larger than Razorwire accepts.",
+            )
+        }
+    };
+    drop(body_room);
 
     let path = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
     let url = format!("{}{}", state.settings.upstream, path);
@@ -1223,6 +1279,38 @@ fn raw_reply_path(path: &str) -> bool {
     ]
     .iter()
     .any(|end| path.ends_with(end))
+}
+
+/// A client over one of its limits. OpenAI's SDKs wait and retry on 429.
+/// The connection is closed after the answer, so a crowd that is turned
+/// away does not keep holding connections.
+fn refuse_client(refusal: Refusal) -> Response {
+    let mut response = refuse_client_answer(refusal);
+    response
+        .headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    response
+}
+
+fn refuse_client_answer(refusal: Refusal) -> Response {
+    match refusal {
+        Refusal::TooManyAtOnce(limit) => refuse(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_at_once",
+            &format!("This agent already has {limit} requests in flight, its most at once. Try again when one ends."),
+        ),
+        Refusal::RateLimited(wait) => {
+            let mut response = refuse(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "This agent sent more requests this minute than Razorwire allows. Try again shortly.",
+            );
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(wait.as_secs().max(1)));
+            response
+        }
+    }
 }
 
 /// An error produced by the proxy itself, in the shape OpenAI SDKs expect.

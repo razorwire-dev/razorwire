@@ -1092,6 +1092,8 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.3",
  "hmac",
+ "hyper",
+ "hyper-util",
  "reqwest",
  "serde",
  "serde-saphyr",
@@ -1099,6 +1101,7 @@ dependencies = [
  "sha2",
  "tokio",
  "tokio-native-tls",
+ "tower-service",
 ]
 
 [[package]]

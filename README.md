@@ -392,6 +392,10 @@ model = ChatOpenAI(model="openai/gpt-oss-120b", base_url="http://127.0.0.1:8080/
 | `APPROVAL_TIMEOUT_SECS` | `300` | How long a held call waits for a human, 1 to 3600 |
 | `TLS_CERT`, `TLS_KEY` | unset | PEM certificate chain and PKCS#8 key: serve https |
 | `STREAM_MODE` | `live` | `live`: streamed text reaches the agent as it arrives. `hold`: the whole reply waits until it is checked |
+| `MAX_CONNECTIONS` | `1024` | Connections held at once. Raise the operating system's open-file limit to match |
+| `MAX_CONNECTIONS_PER_IP` | `256` | Connections from one address at once |
+| `MAX_REQUESTS_PER_AGENT` | `128` | Requests one agent may have in flight, or `off`. With agent keys an agent is its key; with none, the proxy is only on this machine and this does not apply |
+| `RATE_LIMIT_PER_MINUTE` | `600` | Requests one agent may start a minute, or `off`. Over it, the agent gets 429 with `Retry-After`, which OpenAI's SDKs wait out and retry |
 | `EXECUTOR_URL`, `EXECUTOR_KEY` | unset | The service that carries out undos and parked calls |
 | `ALERT_URL` and the other `ALERT_` settings | unset | Where to send a message when a call is held. See [Alerts](#alerts) |
 

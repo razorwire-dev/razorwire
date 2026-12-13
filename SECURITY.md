@@ -20,6 +20,7 @@ and to make tampering visible.
 | Text from the model tries to trick the operator's terminal | Control characters and Unicode direction marks are escaped in log lines and in `razorwire approvals`. Reasons typed by an approver are cleaned the same way. |
 | A reply that carries one tool for the check and another for the client | A chat tool call is read by its `type`, as OpenAI's SDKs read it. One that carries both a `function` and a `custom` object, or a type that does not match its object, has no name and is blocked. |
 | A request the check cannot read | Under enforcement, a chat or responses request that is not valid JSON is refused, since the run's counts (loop guard, budget, three strikes) come from it. |
+| Many machines at once | At most 1,024 connections (`MAX_CONNECTIONS`), 256 from one address (`MAX_CONNECTIONS_PER_IP`). A connection that sends nothing, or is slow to send its headers, is closed after 15 seconds. With agent keys, one agent may have 128 requests in flight and start 600 a minute; past that it gets 429 and the connection is closed. A request body is read only after the key is checked and a slot is free, and at most 256 MB of bodies are held at once. |
 | A flood of requests | Request bodies are capped at 32 MB (16 KB on the admin API), and so are replies other than file and audio content. A streamed reply with more than 4,096 tool calls cannot be checked and is refused. At most 512 requests run at once; more get 503. At most 256 calls wait for approval at once. Failed key checks are logged at most 20 times a minute. A provider that goes silent for 10 minutes is given up on. |
 | The admin key crosses a network in the clear | The admin commands refuse a plain-http `RAZORWIRE_URL` unless it points at this machine. With `TLS_CERT` and `TLS_KEY`, Razorwire serves https itself (TLS 1.2 or later). A slow TLS handshake is cut off after 10 seconds, and at most 256 run at once. |
 | A bad config silently turns protection off | A policy, keys file, audit key, certificate, executor or alert setting that is missing or invalid stops the proxy from starting. A reload that finds an invalid file changes nothing. |
@@ -88,8 +89,13 @@ and to make tampering visible.
   machine from reaching the provider at all.
 - **A wrong policy, or a wrong approval.** Razorwire does what the policy and
   the approver say. Start a new policy in `mode: shadow` and read the log.
-- **Network-level denial of service.** Slow or half-open connections are a
-  job for the reverse proxy in front.
+- **A large distributed flood.** Razorwire caps connections in total and per
+  address, closes slow or idle connections, and limits each agent, so a
+  crowd cannot exhaust its memory or file handles or lock other agents out.
+  It cannot stop traffic that fills the network link or the machine before
+  it arrives: that is the job of a firewall, a reverse proxy or a DDoS
+  service in front. Machines behind one address (an office NAT) share that
+  address's connection limit.
 
 ## A safe setup
 

@@ -18,6 +18,11 @@ axum = "0.8"
 cel = { version = "0.16", default-features = false, features = ["regex"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = "0.4.3"
+# The server loop itself, for header timeouts and connection limits. Both
+# are already used by axum; these are the same versions.
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["server", "server-auto", "tokio", "http1", "http2", "service"] }
+tower-service = "0.3"
 hmac = "0.13.0"
 reqwest = { version = "0.12", features = ["stream"] }
 serde = { version = "1", features = ["derive"] }

@@ -10,16 +10,18 @@ mod approvals;
 mod audit;
 mod auth;
 mod executor;
+mod limits;
 mod openai;
 mod policy;
 mod proxy;
 mod rollback;
+mod serve;
 mod sse;
 mod tls;
 
 use std::{env, io::Write, net::SocketAddr, process, sync::Arc, time::Duration};
 
-use axum::{extract::DefaultBodyLimit, routing::get, serve::ListenerExt, Router};
+use axum::{extract::DefaultBodyLimit, routing::get, Router};
 use serde_json::json;
 
 use audit::Audit;
@@ -147,6 +149,7 @@ async fn serve() -> Result<(), String> {
     let upstream_key = setting("UPSTREAM_API_KEY")
         .map(|key| proxy::upstream_authorization(&key))
         .transpose()?;
+    let limits = Arc::new(limits::Limits::from_settings(setting)?);
     let approval_timeout = match setting("APPROVAL_TIMEOUT_SECS") {
         None => DEFAULT_APPROVAL_TIMEOUT_SECS,
         Some(text) => text
@@ -311,7 +314,14 @@ async fn serve() -> Result<(), String> {
     let summary = config.summary();
     let has_executor = executor.is_some();
     let has_alerts = alerts.is_some();
-    let state = Arc::new(AppState::new(settings, config, audit, executor, alerts)?);
+    let state = Arc::new(AppState::new(
+        settings,
+        config,
+        audit,
+        executor,
+        alerts,
+        limits.clone(),
+    )?);
     if has_executor {
         // Calls parked before a restart can still be decided.
         match state.audit.events().await {
@@ -347,33 +357,11 @@ async fn serve() -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .map_err(|err| format!("cannot listen on {listen}: {err}"))?;
-    let served = match tls {
-        None => {
-            // Streamed replies go out event by event. Without TCP_NODELAY,
-            // Nagle's algorithm holds each small write back until the client
-            // acknowledges the last one, which costs about 40 ms a reply.
-            let listener = listener.tap_io(|tcp| {
-                let _ = tcp.set_nodelay(true);
-            });
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .await
-        }
-        Some(acceptor) => {
-            let listener = tls::TlsListener::new(listener, acceptor)
-                .map_err(|err| format!("cannot listen on {listen}: {err}"))?
-                // Gives the handlers the client's address, as plain TCP does.
-                .tap_io(|_| {});
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .await
-        }
-    };
-    served.map_err(|err| format!("the server stopped: {err}"))
+    match tls {
+        None => serve::plain(listener, app, limits).await,
+        Some(acceptor) => serve::tls(tls::TlsListener::new(listener, acceptor, limits), app).await,
+    }
+    Ok(())
 }
 
 async fn healthz() -> &'static str {

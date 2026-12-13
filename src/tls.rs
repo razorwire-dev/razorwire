@@ -7,7 +7,7 @@
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-use axum::serve::Listener;
+use crate::limits::{ConnectionGuard, Limits};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{mpsc, Semaphore},
@@ -64,13 +64,11 @@ fn trim_start(bytes: &[u8]) -> &[u8] {
 /// handshake. Handshakes run side by side, so one slow client does not hold
 /// up the others.
 pub struct TlsListener {
-    ready: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
-    local: SocketAddr,
+    ready: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr, ConnectionGuard)>,
 }
 
 impl TlsListener {
-    pub fn new(tcp: TcpListener, acceptor: TlsAcceptor) -> std::io::Result<TlsListener> {
-        let local = tcp.local_addr()?;
+    pub fn new(tcp: TcpListener, acceptor: TlsAcceptor, limits: Arc<Limits>) -> TlsListener {
         let (sender, ready) = mpsc::channel(64);
         let acceptor = Arc::new(acceptor);
         let handshakes = Arc::new(Semaphore::new(MAX_HANDSHAKES));
@@ -85,6 +83,10 @@ impl TlsListener {
                         continue;
                     }
                 };
+                // Over the connection limits: closed before any handshake.
+                let Some(guard) = limits.connection(peer.ip()) else {
+                    continue;
+                };
                 // Streamed events are small writes; send each one at once
                 // instead of waiting on Nagle's algorithm.
                 let _ = stream.set_nodelay(true);
@@ -98,29 +100,21 @@ impl TlsListener {
                     let handshake =
                         tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream));
                     if let Ok(Ok(stream)) = handshake.await {
-                        let _ = sender.send((stream, peer)).await;
+                        let _ = sender.send((stream, peer, guard)).await;
                     }
                 });
             }
         });
-        Ok(TlsListener { ready, local })
+        TlsListener { ready }
     }
-}
 
-impl Listener for TlsListener {
-    type Io = TlsStream<TcpStream>;
-    type Addr = SocketAddr;
-
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+    /// The next connection that finished its handshake.
+    pub async fn next(&mut self) -> (TlsStream<TcpStream>, SocketAddr, ConnectionGuard) {
         match self.ready.recv().await {
             Some(connection) => connection,
             // The accepting task never ends, so this does not happen.
             None => std::future::pending().await,
         }
-    }
-
-    fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        Ok(self.local)
     }
 }
 
