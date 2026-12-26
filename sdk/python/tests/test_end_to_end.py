@@ -383,3 +383,41 @@ def test_a_bad_policy_stops_the_proxy(binary, provider, tmp_path):
     with pytest.raises(RuntimeError, match="stopped at start"):
         Proxy(policy=str(bad), upstream=provider.url, binary=binary).start()
     assert time.monotonic() - started < 15
+
+
+def test_a_call_typed_custom_cannot_hide_behind_a_function_object(proxy):
+    # The OpenAI SDK runs the object the type names, so the check must too.
+    client = proxy.openai_client(agent="ops-bot", max_retries=0)
+    raw = client.chat.completions.with_raw_response.create(
+        model=MODEL, tools=TOOLS, messages=[{"role": "user", "content": 'MIXED db_drop {"database": "production"}'}]
+    )
+    assert not raw.parse().choices[0].message.tool_calls
+    assert blocked_count(raw) == 1
+
+
+def test_a_request_that_cannot_be_read_is_not_sent_on(proxy, provider):
+    import urllib.error
+    import urllib.request
+
+    # JavaScript's JSON.stringify writes a lone surrogate like this; serde
+    # refuses it, and the run's counts would silently start again from zero.
+    body = b'{"model":"m","messages":[{"role":"user","content":"\\ud800"}]}'
+    sent = len(provider.requests)
+    request = urllib.request.Request(
+        proxy.url + "/v1/chat/completions",
+        data=body,
+        headers={"content-type": "application/json", "x-agent-name": "ops-bot"},
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with pytest.raises(urllib.error.HTTPError) as caught:
+        opener.open(request, timeout=10)
+    assert caught.value.code == 400
+    assert json.loads(caught.value.read())["error"]["code"] == "request_not_inspectable"
+    assert len(provider.requests) == sent
+
+
+def test_a_reply_too_large_to_check_is_refused(proxy):
+    client = proxy.openai_client(agent="ops-bot", max_retries=0)
+    with pytest.raises(openai.APIStatusError) as caught:
+        ask(client, 'HUGE\nCALL db_drop {"database": "production"}')
+    assert caught.value.status_code == 502

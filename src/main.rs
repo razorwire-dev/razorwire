@@ -10,16 +10,18 @@ mod approvals;
 mod audit;
 mod auth;
 mod executor;
+mod limits;
 mod openai;
 mod policy;
 mod proxy;
 mod rollback;
+mod serve;
 mod sse;
 mod tls;
 
 use std::{env, io::Write, net::SocketAddr, process, sync::Arc, time::Duration};
 
-use axum::{extract::DefaultBodyLimit, routing::get, serve::ListenerExt, Router};
+use axum::{extract::DefaultBodyLimit, routing::get, Router};
 use serde_json::json;
 
 use audit::Audit;
@@ -147,6 +149,7 @@ async fn serve() -> Result<(), String> {
     let upstream_key = setting("UPSTREAM_API_KEY")
         .map(|key| proxy::upstream_authorization(&key))
         .transpose()?;
+    let limits = Arc::new(limits::Limits::from_settings(setting)?);
     let approval_timeout = match setting("APPROVAL_TIMEOUT_SECS") {
         None => DEFAULT_APPROVAL_TIMEOUT_SECS,
         Some(text) => text
@@ -189,6 +192,23 @@ async fn serve() -> Result<(), String> {
         (None, None) => None,
         _ => return Err("set both EXECUTOR_URL and EXECUTOR_KEY, or neither".into()),
     };
+    if executor.is_some() && audit_key.is_none() {
+        // Parked calls and rollback act on what the audit log says. Without
+        // a key, anyone who can write the file could make the executor act.
+        return Err(
+            "EXECUTOR_URL needs AUDIT_KEY: parked calls and undos are read from the audit log, \
+                    and only a signed log shows if it was changed. Run `razorwire new-audit-key`"
+                .into(),
+        );
+    }
+    if let (Some(alert_key), Some(executor_key)) = (setting("ALERT_KEY"), setting("EXECUTOR_KEY")) {
+        // Alerts and executor requests are signed the same way, and a held
+        // alert carries a tool and its arguments: whoever receives alerts
+        // could replay one to the executor.
+        if alert_key.trim().eq_ignore_ascii_case(executor_key.trim()) {
+            return Err("ALERT_KEY must not be the same as EXECUTOR_KEY. Make a new one with `razorwire new-audit-key`".into());
+        }
+    }
     let alert_target = alerts::Target::from_settings(setting)?;
 
     let audit = Arc::new(Audit::open(&audit_path, audit_key).await?);
@@ -294,7 +314,14 @@ async fn serve() -> Result<(), String> {
     let summary = config.summary();
     let has_executor = executor.is_some();
     let has_alerts = alerts.is_some();
-    let state = Arc::new(AppState::new(settings, config, audit, executor, alerts)?);
+    let state = Arc::new(AppState::new(
+        settings,
+        config,
+        audit,
+        executor,
+        alerts,
+        limits.clone(),
+    )?);
     if has_executor {
         // Calls parked before a restart can still be decided.
         match state.audit.events().await {
@@ -330,27 +357,11 @@ async fn serve() -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .map_err(|err| format!("cannot listen on {listen}: {err}"))?;
-    let served = match tls {
-        None => {
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .await
-        }
-        Some(acceptor) => {
-            let listener = tls::TlsListener::new(listener, acceptor)
-                .map_err(|err| format!("cannot listen on {listen}: {err}"))?
-                // Gives the handlers the client's address, as plain TCP does.
-                .tap_io(|_| {});
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .await
-        }
-    };
-    served.map_err(|err| format!("the server stopped: {err}"))
+    match tls {
+        None => serve::plain(listener, app, limits).await,
+        Some(acceptor) => serve::tls(tls::TlsListener::new(listener, acceptor, limits), app).await,
+    }
+    Ok(())
 }
 
 async fn healthz() -> &'static str {
@@ -372,12 +383,27 @@ fn read_keys_file(path: &str) -> Result<String, String> {
     }
 }
 
+/// Options that create a file only its owner can read and write, on Unix.
+/// On Windows a new file takes its folder's access list; keep Razorwire's
+/// files in a folder the agent's user cannot open.
+pub fn private_file(options: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+}
+
 /// Replace a file in one step, so a crash never leaves it half written. The
 /// new file keeps the old one's permissions.
 fn replace_file(path: &str, text: &str) -> Result<(), String> {
     let temporary = format!("{path}.tmp-{}", process::id());
     let write = || -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&temporary)?;
+        // create_new: never follow a link or reuse a file someone else put
+        // at this predictable name.
+        let mut file = private_file(std::fs::OpenOptions::new().write(true).create_new(true))
+            .open(&temporary)?;
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
         if let Ok(metadata) = std::fs::metadata(path) {
@@ -484,9 +510,7 @@ async fn new_key(args: &[String]) -> Result<(), String> {
     }
     addition.push_str(&auth::key_line(role, name, &key));
     addition.push('\n');
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
+    private_file(std::fs::OpenOptions::new().create(true).append(true))
         .open(&path)
         .and_then(|mut file| file.write_all(addition.as_bytes()))
         .map_err(|err| format!("cannot write keys file {path}: {err}"))?;
@@ -632,7 +656,7 @@ fn verify_log(args: &[String]) -> Result<(), String> {
 
     if report.unsigned_prefix > 0 {
         println!(
-            "{} line{} at the start {} written before signing was turned on, and cannot be checked.",
+            "{} line{} at the start {} written before signing was turned on, and cannot be checked. Razorwire does not restore parked calls or undo anything from them.",
             report.unsigned_prefix,
             if report.unsigned_prefix == 1 { "" } else { "s" },
             if report.unsigned_prefix == 1 { "was" } else { "were" },

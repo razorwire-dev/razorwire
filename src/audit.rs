@@ -11,14 +11,14 @@
 
 use std::{
     fmt::Write as _,
-    io::{Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom, Write as _},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{json, Value};
 use sha2::Sha256;
-use tokio::{fs::OpenOptions, io::AsyncWriteExt, sync::Mutex};
+use tokio::sync::Mutex;
 
 use crate::auth::{hex, unhex};
 
@@ -43,7 +43,11 @@ pub struct Audit {
 }
 
 struct Writer {
-    file: tokio::fs::File,
+    // A plain file, written in place: appending one line to the page cache
+    // takes microseconds, while tokio::fs sends every write and flush to
+    // its blocking pool, under the lock, which capped the whole proxy at a
+    // few thousand lines a second.
+    file: std::fs::File,
     chain: Option<Chain>,
     /// The file does not end with a newline, so the last line was cut short.
     /// The next line starts on a fresh line.
@@ -97,11 +101,10 @@ impl Audit {
                 next_seq: 0,
             },
         });
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
+        // Tool arguments and results can hold customer data: a new log is
+        // readable by its owner only, on Unix.
+        let file = crate::private_file(std::fs::OpenOptions::new().create(true).append(true))
             .open(path)
-            .await
             .map_err(|err| format!("cannot open the audit log {path}: {err}"))?;
         Ok(Audit {
             writer: Mutex::new(Writer {
@@ -141,16 +144,24 @@ impl Audit {
                 Err(err) => return Err(format!("cannot read the audit log {path}: {err}")),
             }
         };
+        // With a key, lines before the first signed one cannot be checked:
+        // anyone who can write the file could have put them there. They are
+        // left out, so a forged parked call or tool call at the top of the
+        // log is never restored or undone.
+        let mut unchecked = 0;
         if let Some(key) = &self.key {
-            if let Some((line, reason)) = verify(&bytes, key).broken {
+            let report = verify(&bytes, key);
+            if let Some((line, reason)) = report.broken {
                 return Err(format!(
                     "the audit log {path} fails its check at line {line}: {reason}. \
                      Nothing is read from a log that may have been changed; `razorwire verify-log` shows the same"
                 ));
             }
+            unchecked = report.unsigned_prefix;
         }
         Ok(bytes
             .split(|&b| b == b'\n')
+            .skip(unchecked)
             .filter_map(|line| {
                 let line = line.strip_suffix(b"\r").unwrap_or(line);
                 serde_json::from_slice::<Value>(line).ok()
@@ -184,9 +195,7 @@ impl Audit {
         }
         print!("{}", line.trim_start_matches('\n'));
 
-        let written = writer.file.write_all(line.as_bytes()).await;
-        let flushed = writer.file.flush().await;
-        match written.and(flushed) {
+        match writer.file.write_all(line.as_bytes()) {
             Ok(()) => {
                 writer.needs_newline = false;
                 if let (Some(chain), Some(mac)) = (writer.chain.as_mut(), mac) {
@@ -522,6 +531,43 @@ mod tests {
         assert_eq!(report.unsigned_prefix, 1);
         assert_eq!(report.signed, 2);
         assert_eq!(report.broken, None);
+    }
+
+    #[tokio::test]
+    async fn unsigned_lines_before_the_chain_are_not_read_back() {
+        let path = temp_log("forged-prefix");
+        write_events(&path, Some(KEY.to_vec()), &["real"]).await;
+        // Someone who can write the file puts a parked call at the top.
+        let mut forged = lines(&path);
+        forged.insert(
+            0,
+            r#"{"event":"approval_parked","approval_id":"apr_forged","tool":"stripe_refund","arguments":{"amount":999999}}"#.into(),
+        );
+        rewrite(&path, &forged);
+
+        let audit = Audit::open(&path, Some(KEY.to_vec())).await.unwrap();
+        let events = audit.events().await.unwrap();
+        assert!(events
+            .iter()
+            .all(|event| event["event"] != "approval_parked"));
+        assert!(events.iter().any(|event| event["event"] == "real"));
+
+        // Without a key nothing can be checked, and every line is read.
+        let plain = temp_log("plain-prefix");
+        write_events(&plain, None, &["old", "new"]).await;
+        let audit = Audit::open(&plain, None).await.unwrap();
+        assert_eq!(audit.events().await.unwrap().len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_new_log_is_readable_by_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_log("mode");
+        let _ = std::fs::remove_file(&path);
+        write_events(&path, None, &["one"]).await;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[tokio::test]

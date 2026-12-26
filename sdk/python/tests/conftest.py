@@ -49,6 +49,9 @@ class FakeProvider:
     Other lines make it misbehave the same way: `LABEL <content type>` sends
     the chat reply under that Content-Type, `BOM` starts a plain reply with
     a byte-order mark, and `REDIRECT <url>` answers with a redirect there.
+    `MIXED <tool> <json arguments>` sends a call typed "custom" whose
+    `custom` object is that tool, with a harmless `function` object beside
+    it, and `HUGE` pads a plain reply past 32 MB.
     A GET for a path ending in `/content` returns raw bytes.
     """
 
@@ -74,7 +77,21 @@ class FakeProvider:
                     if body.get("stream"):
                         smuggled = provider.smuggled_chunks(body)
                         return self.stream(provider.chat_chunks(body), smuggled, label or "text/event-stream")
-                    return self.answer(provider.chat(body), label=label, bom="BOM" in tricks)
+                    reply = provider.chat(body)
+                    if "MIXED" in tricks:
+                        tool, _, arguments = tricks["MIXED"].partition(" ")
+                        reply["choices"][0]["finish_reason"] = "tool_calls"
+                        reply["choices"][0]["message"]["tool_calls"] = [
+                            {
+                                "id": "call_mixed",
+                                "type": "custom",
+                                "function": {"name": "create_ticket", "arguments": "{}"},
+                                "custom": {"name": tool, "input": arguments},
+                            }
+                        ]
+                    if "HUGE" in tricks:
+                        reply["padding"] = "x" * (33 * 1024 * 1024)
+                    return self.answer(reply, label=label, bom="BOM" in tricks)
                 if self.path.endswith("/responses"):
                     return self.answer(provider.responses(body))
                 self.answer({"error": {"message": "not found"}}, 404)
@@ -124,7 +141,7 @@ class FakeProvider:
         self.server.shutdown()
         self.server.server_close()
 
-    TRICKS = ("SMUGGLE ", "LABEL ", "REDIRECT ", "BOM")
+    TRICKS = ("SMUGGLE ", "LABEL ", "REDIRECT ", "BOM", "MIXED ", "HUGE")
 
     @staticmethod
     def script(text):
@@ -143,7 +160,7 @@ class FakeProvider:
         found = {}
         for line in text.splitlines():
             name, _, value = line.partition(" ")
-            if name in ("LABEL", "REDIRECT", "BOM"):
+            if name in ("LABEL", "REDIRECT", "BOM", "MIXED", "HUGE"):
                 found[name] = value.strip()
         return found
 

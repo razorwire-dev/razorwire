@@ -562,6 +562,14 @@ fn visit_responses_api(response: &mut Value, visitor: &mut dyn Visitor) {
         let (tool, arguments) = match item["type"].as_str() {
             Some("function_call") => (named(&item["name"]), parse_arguments(&item["arguments"])),
             Some("custom_tool_call") => (named(&item["name"]), item["input"].clone()),
+            // Built-in tools that the agent's own client carries out: a file
+            // edit, a shell command, a mouse or keyboard action. They are
+            // checked as tools named after their type (apply_patch, shell,
+            // local_shell, computer), with the whole item as the arguments,
+            // so `default: deny` and `tool: "*"` rules cover them too.
+            Some(
+                kind @ ("apply_patch_call" | "shell_call" | "local_shell_call" | "computer_call"),
+            ) => (kind.strip_suffix("_call").map(str::to_owned), item.clone()),
             _ => continue,
         };
         let note = visitor.call("responses", &item["call_id"], tool.as_deref(), &arguments);
@@ -579,14 +587,27 @@ fn visit_responses_api(response: &mut Value, visitor: &mut dyn Visitor) {
 }
 
 /// Name and decoded arguments of one entry in `tool_calls`.
+///
+/// OpenAI's SDKs pick the kind of call by its `type`, so this does too. A
+/// call that carries both a `function` and a `custom` object, or whose
+/// `type` does not match the object it carries, is read as having no name,
+/// which the policy blocks: otherwise the check could read one tool while
+/// the agent's client runs the other.
 fn chat_call_parts(call: &Value) -> (Option<String>, Value) {
-    if let Some(name) = named(&call["function"]["name"]) {
-        return (Some(name), parse_arguments(&call["function"]["arguments"]));
+    let function = call.get("function").filter(|value| !value.is_null());
+    let custom = call.get("custom").filter(|value| !value.is_null());
+    let kind = call.get("type").and_then(Value::as_str);
+    match (kind, function, custom) {
+        (Some("function") | None, Some(function), None) => match named(&function["name"]) {
+            Some(name) => (Some(name), parse_arguments(&function["arguments"])),
+            None => (None, Value::Null),
+        },
+        (Some("custom") | None, None, Some(custom)) => match named(&custom["name"]) {
+            Some(name) => (Some(name), custom["input"].clone()),
+            None => (None, Value::Null),
+        },
+        _ => (None, Value::Null),
     }
-    if let Some(name) = named(&call["custom"]["name"]) {
-        return (Some(name), call["custom"]["input"].clone());
-    }
-    (None, Value::Null)
 }
 
 /// A non-empty string, or nothing.
@@ -739,6 +760,53 @@ mod tests {
 
     fn note(tool: &str) -> String {
         format!("{BLOCK_NOTE} \"{tool}\": Blocked by policy rule x. (rule: x)")
+    }
+
+    #[test]
+    fn a_call_is_read_by_its_type_and_one_with_two_bodies_is_blocked() {
+        let policy = example_policy();
+        let production = json!({ "database": "production" }).to_string();
+        // The check would read read_file; the SDK, going by `type`, runs db_drop.
+        let mixed = json!({
+            "id": "c1",
+            "type": "custom",
+            "function": { "name": "read_file", "arguments": "{}" },
+            "custom": { "name": "db_drop", "input": production },
+        });
+        let mut response = chat_response(vec![mixed.clone()]);
+        assert_eq!(inspect(&mut response, Some(&policy), "").blocked, 1);
+        assert!(
+            response["choices"][0]["message"]
+                .get("tool_calls")
+                .is_none()
+                || response["choices"][0]["message"]["tool_calls"] == json!([])
+        );
+
+        let mut flipped = mixed;
+        flipped["type"] = json!("function");
+        let mut response = chat_response(vec![flipped]);
+        assert_eq!(inspect(&mut response, Some(&policy), "").blocked, 1);
+
+        // A type that does not match the one object present.
+        let mismatched = json!({
+            "id": "c2",
+            "type": "function",
+            "custom": { "name": "read_file", "input": "{}" },
+        });
+        let mut response = chat_response(vec![mismatched]);
+        assert_eq!(inspect(&mut response, Some(&policy), "").blocked, 1);
+
+        // With no type, the one object present is read.
+        let untyped = json!({ "id": "c3", "custom": { "name": "db_drop", "input": production } });
+        let mut response = chat_response(vec![untyped]);
+        assert_eq!(inspect(&mut response, Some(&policy), "").blocked, 1);
+
+        // Ordinary calls are unchanged.
+        let mut response = chat_response(vec![drop_call("c4", "staging")]);
+        assert_eq!(inspect(&mut response, Some(&policy), "").blocked, 0);
+        let custom = json!({ "id": "c5", "type": "custom", "custom": { "name": "read_file", "input": "x" } });
+        let mut response = chat_response(vec![custom]);
+        assert_eq!(inspect(&mut response, Some(&policy), "").blocked, 0);
     }
 
     #[test]
@@ -1162,6 +1230,65 @@ mod tests {
         let choice = &response["choices"][0];
         assert!(choice["message"].get("function_call").is_none());
         assert_eq!(choice["finish_reason"], "stop");
+    }
+
+    #[test]
+    fn client_run_builtin_calls_are_checked_by_their_type() {
+        let deny = Policy::parse("version: 1\nmode: enforce\ndefault: deny\nrules:\n  - id: reads\n    match:\n      tool: read_file\n    action: allow\n")
+            .expect("policy should parse");
+        let mut response = json!({
+            "object": "response",
+            "output": [
+                { "type": "apply_patch_call", "call_id": "p1", "operation": { "type": "update_file", "path": "/etc/passwd", "diff": "x" } },
+                { "type": "shell_call", "call_id": "s1", "action": { "commands": ["rm -rf /"] } },
+                { "type": "local_shell_call", "call_id": "l1", "action": { "type": "exec", "command": ["rm", "-rf", "/"] } },
+                { "type": "computer_call", "call_id": "k1", "action": { "type": "click", "x": 1, "y": 2 } },
+                { "type": "web_search_call", "id": "w1", "status": "completed" },
+                { "type": "function_call", "call_id": "f1", "name": "read_file", "arguments": "{}" }
+            ]
+        });
+        let inspection = inspect(&mut response, Some(&deny), "");
+        assert_eq!(inspection.blocked, 4);
+        let tools: Vec<&str> = inspection
+            .events
+            .iter()
+            .filter_map(|e| e["tool"].as_str())
+            .collect();
+        assert_eq!(
+            tools,
+            [
+                "apply_patch",
+                "shell",
+                "local_shell",
+                "computer",
+                "read_file"
+            ]
+        );
+        let kinds: Vec<&str> = response["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["type"].as_str().unwrap())
+            .collect();
+        // The provider-run search is left alone; the allowed call stays.
+        assert_eq!(
+            kinds,
+            [
+                "message",
+                "message",
+                "message",
+                "message",
+                "web_search_call",
+                "function_call"
+            ]
+        );
+
+        // Under default: allow they still pass.
+        let mut response = json!({ "output": [ { "type": "shell_call", "call_id": "s1", "action": { "commands": ["ls"] } } ] });
+        assert_eq!(
+            inspect(&mut response, Some(&example_policy()), "").blocked,
+            0
+        );
     }
 
     #[test]

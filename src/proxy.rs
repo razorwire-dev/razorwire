@@ -35,6 +35,7 @@ use crate::{
     audit::{now_ms, Audit},
     auth::{self, Keys, Role},
     executor::Executor,
+    limits::{Limits, Refusal},
     openai,
     policy::{Mode, Policy},
     sse::{self, Captured, StreamCapture},
@@ -155,6 +156,7 @@ pub struct AppState {
     next_request_id: AtomicU64,
     in_flight: Arc<Semaphore>,
     failures: StdMutex<FailureWindow>,
+    limits: Arc<Limits>,
 }
 
 impl AppState {
@@ -164,13 +166,25 @@ impl AppState {
         audit: Arc<Audit>,
         executor: Option<Executor>,
         alerts: Option<Arc<Alerts>>,
+        limits: Arc<Limits>,
     ) -> Result<AppState, String> {
-        let client = reqwest::Client::builder()
+        let mut client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(UPSTREAM_READ_TIMEOUT)
             // A redirect is passed back to the agent, never followed with the
             // provider key attached.
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(reqwest::redirect::Policy::none());
+        let plain_http = settings
+            .upstream
+            .get(..7)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"));
+        if plain_http {
+            // Plain http is only allowed to this machine. An HTTP_PROXY
+            // setting would send the provider key, in the clear, through
+            // the proxy instead.
+            client = client.no_proxy();
+        }
+        let client = client
             .build()
             .map_err(|err| format!("cannot build the HTTP client: {err}"))?;
         Ok(AppState {
@@ -191,6 +205,7 @@ impl AppState {
             next_request_id: AtomicU64::new(1),
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
             failures: StdMutex::new(FailureWindow::default()),
+            limits,
         })
     }
 
@@ -337,7 +352,7 @@ pub async fn forward(
     method: Method,
     uri: Uri,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
     let request_id = state.next_request_id.fetch_add(1, Ordering::Relaxed);
     if is_own_path(uri.path()) {
@@ -354,13 +369,65 @@ pub async fn forward(
         Ok(agent) => agent,
         Err(refusal) => return *refusal,
     };
+    // One client cannot take every slot, or more than its share a minute.
+    // An agent with a key is one client wherever it connects from; with no
+    // agent keys the proxy only listens on this machine, where every agent
+    // shares one address, so no per-client limit applies there.
+    let client = if config.keys.count(Role::Agent) > 0 {
+        Some(format!("agent:{agent}"))
+    } else if !peer.ip().is_loopback() {
+        Some(format!("ip:{}", peer.ip()))
+    } else {
+        None
+    };
+    let _client_slot = match client.map(|client| state.limits.request(&client)) {
+        None => None,
+        Some(Ok(slot)) => Some(slot),
+        Some(Err(refusal)) => return refuse_client(refusal),
+    };
     let Ok(permit) = state.in_flight.clone().try_acquire_owned() else {
-        return refuse(
+        let mut response = refuse(
             StatusCode::SERVICE_UNAVAILABLE,
             "busy",
             "Razorwire is handling too many requests at once. Try again shortly.",
         );
+        response
+            .headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+        return response;
     };
+    // The body is read only now, once the client is known and has a slot,
+    // and only while the memory set aside for bodies has room: a crowd of
+    // clients sending large bodies slowly cannot fill memory.
+    let length = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok());
+    if length.is_some_and(|length| length > MAX_BODY_BYTES as u64) {
+        return refuse(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request_too_large",
+            "The request body is larger than Razorwire accepts.",
+        );
+    }
+    let Some(body_room) = state.limits.body(length, MAX_BODY_BYTES) else {
+        return refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "busy",
+            "Razorwire is reading too many request bodies at once. Try again shortly.",
+        );
+    };
+    let body = match axum::body::to_bytes(body, MAX_BODY_BYTES).await {
+        Ok(body) => body,
+        Err(_) => {
+            return refuse(
+                StatusCode::BAD_REQUEST,
+                "request_unreadable",
+                "The request body was cut short or is larger than Razorwire accepts.",
+            )
+        }
+    };
+    drop(body_room);
 
     let path = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
     let url = format!("{}{}", state.settings.upstream, path);
@@ -394,7 +461,29 @@ pub async fn forward(
             let wants_stream = request.get("stream") == Some(&Value::Bool(true));
             (openai::History::from_request(&request), wants_stream)
         }
-        Err(_) => (openai::History::default(), false),
+        Err(_) => {
+            // Under enforcement the run's counts come from this conversation.
+            // A body the agent's client wrote but serde cannot read (a lone
+            // surrogate escape such as "\ud800", which JavaScript writes)
+            // would otherwise reset them to zero, and the loop guard,
+            // budget and three-strikes rules would never fire.
+            let enforcing = config
+                .policy
+                .as_ref()
+                .is_some_and(|policy| policy.mode() == Mode::Enforce);
+            if enforcing && !body.is_empty() && carries_conversation(uri.path()) {
+                let message = "razorwire could not read this request as JSON, so it cannot \
+                               check the run it belongs to. It was not sent on.";
+                state
+                    .record(
+                        Some(request_id),
+                        json!({ "event": "request_refused", "path": uri.path(), "reason": message }),
+                    )
+                    .await;
+                return refuse(StatusCode::BAD_REQUEST, "request_not_inspectable", message);
+            }
+            (openai::History::default(), false)
+        }
     };
 
     let upstream = match state
@@ -505,8 +594,18 @@ pub async fn forward(
             ),
         }
     } else {
-        let bytes = match upstream.bytes().await {
-            Ok(bytes) => bytes,
+        // File and audio content can be large; anything else is read, and a
+        // provider that sends without end must not use up the proxy's memory.
+        let limit = if raw { usize::MAX } else { MAX_STREAM_BYTES };
+        let bytes = match read_capped(upstream, limit).await {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                let reason = "the response is too large to check";
+                return match enforced {
+                    Some(_) => refuse_response(&state, request_id, uri.path(), reason).await,
+                    None => refuse(StatusCode::BAD_GATEWAY, "upstream_too_large", reason),
+                };
+            }
             Err(err) => {
                 let message = format!("upstream response was cut short: {err}");
                 eprintln!("razorwire: {message}");
@@ -1035,26 +1134,47 @@ fn watch_stream(
     upstream: reqwest::Response,
     permit: OwnedSemaphorePermit,
 ) -> Body {
+    // The stream is passed on whatever its size, but read on the side only
+    // up to the same cap as a checked one, so it cannot use up memory.
     let stream = stream::unfold(
-        Some((upstream, StreamCapture::default(), history, permit)),
+        Some((
+            upstream,
+            Some(StreamCapture::default()),
+            0usize,
+            history,
+            permit,
+        )),
         move |progress| {
             let state = state.clone();
             let agent = agent.clone();
             let policy = policy.clone();
             async move {
-                let (mut upstream, mut capture, history, permit) = progress?;
+                let (mut upstream, mut capture, mut read, history, permit) = progress?;
                 match upstream.chunk().await {
                     Ok(Some(chunk)) => {
-                        capture.feed(&chunk);
-                        Some((Ok(chunk), Some((upstream, capture, history, permit))))
+                        read = read.saturating_add(chunk.len());
+                        if read > MAX_STREAM_BYTES && capture.take().is_some() {
+                            let event = json!({
+                                "event": "capture_truncated",
+                                "reason": "the streamed response is too large to read on the side; its tool calls are not in this log",
+                            });
+                            state.record(Some(request_id), event).await;
+                        }
+                        if let Some(capture) = capture.as_mut() {
+                            capture.feed(&chunk);
+                        }
+                        Some((Ok(chunk), Some((upstream, capture, read, history, permit))))
                     }
                     Ok(None) => {
-                        let mut reply = match capture.finish() {
-                            Captured::Chat(completion) => completion,
-                            Captured::Responses { response, .. } => response,
-                            Captured::Unreadable(_)
-                            | Captured::ProviderError(_)
-                            | Captured::Nothing => return None,
+                        let mut reply = match capture.map(StreamCapture::finish) {
+                            None => return None,
+                            Some(captured) => match captured {
+                                Captured::Chat(completion) => completion,
+                                Captured::Responses { response, .. } => response,
+                                Captured::Unreadable(_)
+                                | Captured::ProviderError(_)
+                                | Captured::Nothing => return None,
+                            },
                         };
                         let inspection = openai::inspect_response(
                             &mut reply,
@@ -1073,6 +1193,27 @@ fn watch_stream(
         },
     );
     Body::from_stream(stream)
+}
+
+/// The whole body, or nothing if it grows past `limit` bytes.
+async fn read_capped(
+    mut upstream: reqwest::Response,
+    limit: usize,
+) -> Result<Option<Bytes>, reqwest::Error> {
+    if upstream
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Ok(None);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = upstream.chunk().await? {
+        if body.len().saturating_add(chunk.len()) > limit {
+            return Ok(None);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Some(Bytes::from(body)))
 }
 
 /// Record that a response was withheld and build the error the agent gets.
@@ -1122,6 +1263,12 @@ fn is_encoded(headers: &HeaderMap) -> bool {
 /// a model's reply: file and media content, speech, and transcripts. Under
 /// enforcement these may come back in any form; every other reply must be
 /// one Razorwire can read.
+/// Endpoints whose request carries the conversation a run is counted from.
+fn carries_conversation(path: &str) -> bool {
+    let path = path.trim_end_matches('/').to_ascii_lowercase();
+    path.ends_with("/chat/completions") || path.ends_with("/responses")
+}
+
 fn raw_reply_path(path: &str) -> bool {
     let path = path.trim_end_matches('/').to_ascii_lowercase();
     [
@@ -1132,6 +1279,38 @@ fn raw_reply_path(path: &str) -> bool {
     ]
     .iter()
     .any(|end| path.ends_with(end))
+}
+
+/// A client over one of its limits. OpenAI's SDKs wait and retry on 429.
+/// The connection is closed after the answer, so a crowd that is turned
+/// away does not keep holding connections.
+fn refuse_client(refusal: Refusal) -> Response {
+    let mut response = refuse_client_answer(refusal);
+    response
+        .headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    response
+}
+
+fn refuse_client_answer(refusal: Refusal) -> Response {
+    match refusal {
+        Refusal::TooManyAtOnce(limit) => refuse(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_at_once",
+            &format!("This agent already has {limit} requests in flight, its most at once. Try again when one ends."),
+        ),
+        Refusal::RateLimited(wait) => {
+            let mut response = refuse(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "This agent sent more requests this minute than Razorwire allows. Try again shortly.",
+            );
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(wait.as_secs().max(1)));
+            response
+        }
+    }
 }
 
 /// An error produced by the proxy itself, in the shape OpenAI SDKs expect.

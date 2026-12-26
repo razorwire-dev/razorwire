@@ -78,11 +78,17 @@ impl Executor {
                 MIN_KEY_BYTES * 2
             ));
         }
-        let http = reqwest::Client::builder()
+        let mut http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(TIMEOUT)
             // An action is never sent anywhere but the configured address.
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(reqwest::redirect::Policy::none());
+        if parsed.scheme() == "http" {
+            // Plain http is only allowed to this machine; never send a
+            // signed job through an HTTP_PROXY instead.
+            http = http.no_proxy();
+        }
+        let http = http
             .build()
             .map_err(|err| format!("cannot build the HTTP client: {err}"))?;
         let shown = match parsed.port() {
@@ -117,14 +123,22 @@ impl Executor {
             .body(body)
             .send()
             .await
-            .map_err(|err| format!("cannot reach the executor at {}: {err}", self.shown))?;
+            // The error's own text would show the whole EXECUTOR_URL, path
+            // and query included, which can hold a secret.
+            .map_err(|err| {
+                format!(
+                    "cannot reach the executor at {}: {}",
+                    self.shown,
+                    err.without_url()
+                )
+            })?;
         let status = response.status();
 
         let mut bytes = Vec::new();
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|err| format!("the executor's answer was cut short: {err}"))?
+            .map_err(|err| format!("the executor's answer was cut short: {}", err.without_url()))?
         {
             bytes.extend_from_slice(&chunk);
             if bytes.len() > MAX_ANSWER_BYTES {

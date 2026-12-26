@@ -42,6 +42,14 @@ from typing import Any, Callable, Dict, Optional, Set, Tuple
 from .signing import DEFAULT_MAX_AGE, Key, SignatureError, key_bytes, verify
 
 MAX_BODY = 1024 * 1024
+# Jobs handled at once by server(); more are closed at once instead of
+# each getting a thread, so a flood of connections cannot exhaust memory.
+MAX_WORKERS = 32
+# Seconds a connection may take to send its request.
+SOCKET_TIMEOUT = 30
+# Answers remembered so a retried id is not run twice. Past this, the oldest
+# are forgotten; pass log= to keep them all across restarts.
+MAX_REMEMBERED = 100_000
 MAX_ERROR = 500
 
 Action = Callable[["Job"], Any]
@@ -73,6 +81,10 @@ class Job:
             raise ValueError("a job needs an id and a tool")
         if "arguments" not in raw:
             raise ValueError("a job needs arguments")
+        # Alerts are signed the same way and can carry a tool and arguments;
+        # only Razorwire's own jobs are carried out.
+        if raw.get("kind") not in ("call", "undo"):
+            raise ValueError("a job's kind must be call or undo")
         return cls(
             kind=str(raw.get("kind") or ""),
             id=job_id,
@@ -176,7 +188,7 @@ class Executor:
         except ValueError:
             result = str(result)
         with self._lock:
-            self._done[job.id] = result
+            self._remember(job.id, result)
             self._running.discard(job.id)
             if self._log:
                 entry = {
@@ -203,6 +215,8 @@ class Executor:
 
         class Handler(BaseHTTPRequestHandler):
             server_version = "razorwire-executor"
+            # A client that sends its request slowly is cut off.
+            timeout = SOCKET_TIMEOUT
 
             def log_message(self, format: str, *args: Any) -> None:
                 pass
@@ -229,9 +243,7 @@ class Executor:
             def do_GET(self) -> None:
                 self.answer(405, {"error": "send jobs with POST"})
 
-        httpd = ThreadingHTTPServer((host, port), Handler)
-        httpd.daemon_threads = True
-        return httpd
+        return _BoundedServer((host, port), Handler)
 
     def serve(self, host: str = "127.0.0.1", port: int = 9100) -> None:
         """Answer jobs until stopped."""
@@ -246,6 +258,12 @@ class Executor:
         finally:
             httpd.server_close()
 
+    def _remember(self, job_id: str, result: Any) -> None:
+        self._done.pop(job_id, None)
+        self._done[job_id] = result
+        while len(self._done) > MAX_REMEMBERED:
+            del self._done[next(iter(self._done))]
+
     def _load(self, path: str) -> None:
         with open(path, encoding="utf-8") as log:
             for line in log:
@@ -254,4 +272,30 @@ class Executor:
                 except ValueError:
                     continue
                 if isinstance(entry, dict) and isinstance(entry.get("id"), str) and "result" in entry:
-                    self._done[entry["id"]] = entry["result"]
+                    self._remember(entry["id"], entry["result"])
+
+
+class _BoundedServer(ThreadingHTTPServer):
+    """A threading server that runs at most MAX_WORKERS requests at once."""
+
+    daemon_threads = True
+
+    def __init__(self, address: Tuple[str, int], handler: Any) -> None:
+        super().__init__(address, handler)
+        self._slots = threading.BoundedSemaphore(MAX_WORKERS)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()

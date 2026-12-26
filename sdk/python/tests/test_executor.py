@@ -57,6 +57,19 @@ def test_unsigned_or_bad_jobs_are_refused():
     assert calls == []
 
 
+def test_a_signed_alert_is_not_a_job():
+    # A held call's JSON alert names a tool and its arguments, signed the
+    # same way. If ALERT_KEY were EXECUTOR_KEY, a receiver could replay it.
+    executor, calls = make()
+    alert = json.dumps(
+        {"kind": "held", "id": "apr_0123456789abcdef01234567", "tool": "close_ticket", "arguments": {"id": 812}}
+    ).encode()
+    assert executor.handle(alert, signed(alert))[0] == 400
+    untyped = json.dumps({"id": "und_1", "tool": "close_ticket", "arguments": {"id": 812}}).encode()
+    assert executor.handle(untyped, signed(untyped))[0] == 400
+    assert calls == []
+
+
 def test_a_failed_action_can_be_tried_again():
     executor = Executor(KEY)
     attempts = []
@@ -140,3 +153,41 @@ def test_over_http(monkeypatch):
         server.shutdown()
         server.server_close()
     assert len(calls) == 1
+
+
+def test_remembered_answers_are_capped(monkeypatch):
+    import razorwire.executor as module
+
+    monkeypatch.setattr(module, "MAX_REMEMBERED", 2)
+    executor, calls = make()
+    for n in range(3):
+        body = job(job_id=f"und_{n:024d}")
+        assert executor.handle(body, signed(body))[0] == 200
+    assert len(executor._done) == 2
+    assert "und_" + "0" * 24 not in executor._done
+
+
+def test_the_server_cuts_off_slow_clients_and_caps_workers():
+    import socket
+
+    import razorwire.executor as module
+
+    executor, _ = make()
+    httpd = executor.server(port=0)
+    assert httpd.RequestHandlerClass.timeout == module.SOCKET_TIMEOUT
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # Fill every worker with a client that sends nothing.
+        idle = [socket.create_connection(httpd.server_address) for _ in range(module.MAX_WORKERS)]
+        import time
+
+        time.sleep(0.3)
+        extra = socket.create_connection(httpd.server_address)
+        extra.settimeout(5)
+        assert extra.recv(1) == b"", "a connection beyond the workers is closed at once"
+        for conn in idle + [extra]:
+            conn.close()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

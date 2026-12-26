@@ -52,3 +52,17 @@ def test_openai_clients():
     assert client.default_headers["x-agent-name"] == "support-bot"
     async_client = razorwire.async_openai_client(key=KEY)
     assert async_client.api_key == KEY
+
+
+def test_plain_http_keys_skip_environment_proxies(monkeypatch):
+    pytest.importorskip("openai")
+    # A proxy named in the environment must not see the agent's key in clear.
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+    client = razorwire.openai_client(key=KEY)
+    assert client._client._trust_env is False
+    async_client = razorwire.async_openai_client(key=KEY)
+    assert async_client._client._trust_env is False
+    # Over https the caller's environment is respected.
+    https = razorwire.openai_client(url="https://razorwire.example", key=KEY)
+    assert https._client._trust_env is True
