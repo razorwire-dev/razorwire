@@ -385,6 +385,24 @@ pub async fn forward(
         Some(Ok(slot)) => Some(slot),
         Some(Err(refusal)) => return refuse_client(refusal),
     };
+    let path = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
+    let enforcing = config
+        .policy
+        .as_ref()
+        .is_some_and(|policy| policy.mode() == Mode::Enforce);
+    if enforcing && is_assistants_path(path) {
+        state
+            .record(
+                Some(request_id),
+                json!({ "event": "request_refused", "path": uri.path(), "reason": ASSISTANTS_REFUSED }),
+            )
+            .await;
+        return refuse(
+            StatusCode::FORBIDDEN,
+            "endpoint_not_checked",
+            ASSISTANTS_REFUSED,
+        );
+    }
     let Ok(permit) = state.in_flight.clone().try_acquire_owned() else {
         let mut response = refuse(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -429,7 +447,6 @@ pub async fn forward(
     };
     drop(body_room);
 
-    let path = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
     let url = format!("{}{}", state.settings.upstream, path);
 
     // The conversation the agent sent tells us where its run stands. Read it
@@ -467,10 +484,6 @@ pub async fn forward(
             // surrogate escape such as "\ud800", which JavaScript writes)
             // would otherwise reset them to zero, and the loop guard,
             // budget and three-strikes rules would never fire.
-            let enforcing = config
-                .policy
-                .as_ref()
-                .is_some_and(|policy| policy.mode() == Mode::Enforce);
             if enforcing && !body.is_empty() && carries_conversation(uri.path()) {
                 let message = "razorwire could not read this request as JSON, so it cannot \
                                check the run it belongs to. It was not sent on.";
@@ -1259,6 +1272,45 @@ fn is_encoded(headers: &HeaderMap) -> bool {
         })
 }
 
+const ASSISTANTS_REFUSED: &str = "Razorwire does not check the tool calls of the Assistants API \
+    (/threads), so it does not forward them while a policy is enforced. Use chat completions or \
+    responses instead.";
+
+/// Whether a request is for the Assistants API's threads and runs. A run asks
+/// for tool calls in a shape that is not checked here. Judged by the path as
+/// the provider may read it: dot segments resolved, and escapes decoded.
+fn is_assistants_path(path: &str) -> bool {
+    let resolved = reqwest::Url::parse(&format!("http://provider{path}"))
+        .map_or_else(|_| path.to_owned(), |url| url.path().to_owned());
+    let mut path = resolved.into_bytes();
+    // More than once, in case something on the way decodes it too.
+    for _ in 0..3 {
+        path = percent_decoded(&path);
+    }
+    path.split(|byte| matches!(byte, b'/' | b'\\'))
+        .any(|segment| segment.eq_ignore_ascii_case(b"threads"))
+}
+
+/// The bytes with each `%xx` escape replaced by the byte it stands for.
+fn percent_decoded(text: &[u8]) -> Vec<u8> {
+    let digit = |byte: Option<&u8>| byte.and_then(|byte| char::from(*byte).to_digit(16));
+    let mut decoded = Vec::with_capacity(text.len());
+    let mut at = 0;
+    while let Some(&byte) = text.get(at) {
+        match (byte, digit(text.get(at + 1)), digit(text.get(at + 2))) {
+            (b'%', Some(high), Some(low)) => {
+                decoded.push((high * 16 + low) as u8);
+                at += 3;
+            }
+            _ => {
+                decoded.push(byte);
+                at += 1;
+            }
+        }
+    }
+    decoded
+}
+
 /// Endpoints whose replies clients read as raw bytes or plain text, never as
 /// a model's reply: file and media content, speech, and transcripts. Under
 /// enforcement these may come back in any form; every other reply must be
@@ -1478,6 +1530,41 @@ mod tests {
             "/v1/contents",
         ] {
             assert!(!raw_reply_path(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn assistants_paths_are_recognised_however_they_are_spelled() {
+        for path in [
+            "/v1/threads",
+            "/v1/threads/runs",
+            "/v1/threads/t/runs/r/submit_tool_outputs?stream=true",
+            "/openai/threads/t/runs?api-version=2024-05-01-preview",
+            "/v1//Threads/t/runs/",
+            "/v1/%74hread%73/t/runs",
+            "/v1/%2574hreads/t/runs",
+            "/v1%2fthreads%2ft%2fruns",
+            "/v1/%5cthreads/t/runs",
+            "/v1/x/../threads/t/runs",
+            "/../threads/t/runs",
+            "/v1/x/%2e%2e%2fthreads/t/runs",
+        ] {
+            assert!(is_assistants_path(path), "{path}");
+        }
+        for path in [
+            "/",
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1/responses/threads_1?after=threads",
+            "/v1/chat/completions?next=/threads/t/runs",
+            "/v1/files/threads.json/content",
+            "/v1/threads/../chat/completions",
+            "/v1/assistants",
+            "/v1/models/100%",
+            "/v1/models/%zz%7",
+            "/v1/models/caf\u{e9}",
+        ] {
+            assert!(!is_assistants_path(path), "{path}");
         }
     }
 

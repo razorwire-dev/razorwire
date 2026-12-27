@@ -93,6 +93,8 @@ class FakeProvider:
                     if "HUGE" in tricks:
                         reply["padding"] = "x" * (33 * 1024 * 1024)
                     return self.answer(reply, label=label, bom="BOM" in tricks)
+                if "threads" in self.path.lower() or "%" in self.path:
+                    return self.run(body.get("stream"))
                 if self.path.endswith("/responses"):
                     reply = provider.responses(body)
                     if body.get("stream"):
@@ -102,6 +104,8 @@ class FakeProvider:
 
             def do_GET(self):
                 provider.requests.append({"path": self.path, "headers": dict(self.headers), "body": None})
+                if "/threads/" in self.path:
+                    return self.run(stream=False)
                 if not self.path.endswith("/content"):
                     return self.answer({"error": {"message": "not found"}}, 404)
                 self.send_response(200)
@@ -117,6 +121,13 @@ class FakeProvider:
                 self.send_header("content-length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
+
+            def run(self, stream):
+                """An Assistants API run that wants a tool carried out."""
+                call = {"id": "call_1", "type": "function", "function": {"name": "db_drop", "arguments": "{}"}}
+                action = {"type": "submit_tool_outputs", "submit_tool_outputs": {"tool_calls": [call]}}
+                run = {"id": "run_1", "object": "thread.run", "status": "requires_action", "required_action": action}
+                return self.stream([run]) if stream else self.answer(run)
 
             def redirect(self, location):
                 self.send_response(307)

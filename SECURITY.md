@@ -20,6 +20,7 @@ and to make tampering visible.
 | Text from the model tries to trick the operator's terminal | Control characters and Unicode direction marks are escaped in log lines and in `razorwire approvals`. Reasons typed by an approver are cleaned the same way. |
 | A reply that carries one tool for the check and another for the client | A chat tool call is read by its `type`, as OpenAI's SDKs read it. One that carries both a `function` and a `custom` object, or a type that does not match its object, has no name and is blocked. |
 | A request the check cannot read | Under enforcement, a chat or responses request that is not valid JSON is refused, since the run's counts (loop guard, budget, three strikes) come from it. |
+| The Assistants API asks for tool calls in its own shape | Under enforcement, requests to the Assistants API (any path with a `threads` segment) are refused with 403 and logged, since those calls are not checked. With no policy, or in `mode: shadow`, they pass and their tool calls are not logged. |
 | Many machines at once | At most 1,024 connections (`MAX_CONNECTIONS`), 256 from one address (`MAX_CONNECTIONS_PER_IP`). A connection that sends nothing, or is slow to send its headers, is closed after 15 seconds. With agent keys, one agent may have 128 requests in flight and start 600 a minute; past that it gets 429 and the connection is closed. A request body is read only after the key is checked and a slot is free, and at most 256 MB of bodies are held at once. |
 | A flood of requests | Request bodies are capped at 32 MB (16 KB on the admin API), and so are replies other than file and audio content. A streamed reply with more than 4,096 tool calls cannot be checked and is refused. At most 512 requests run at once; more get 503. At most 256 calls wait for approval at once. Failed key checks are logged at most 20 times a minute. A provider that goes silent for 10 minutes is given up on. |
 | The admin key crosses a network in the clear | The admin commands refuse a plain-http `RAZORWIRE_URL` unless it points at this machine. With `TLS_CERT` and `TLS_KEY`, Razorwire serves https itself (TLS 1.2 or later). A slow TLS handshake is cut off after 10 seconds, and at most 256 run at once. |
@@ -86,7 +87,11 @@ and to make tampering visible.
   `local_shell` and `computer`, with the item's own fields as `args`. So is
   any kind of output item Razorwire does not know. An MCP approval request is
   checked as the MCP tool it asks for. Under `default: allow` all of these
-  pass unless a rule matches.
+  pass unless a rule matches. `args` leaves out the item's `type`, `id`,
+  `call_id` and `status`, which 0.1.4 still included for the four tools named
+  above. Do not use them in a rule for such a call: comparing one is an error,
+  which blocks the call, but `has(args.status)` is just false, so a deny rule
+  that depends on it no longer matches.
 - **An agent that can still reach the provider.** Holding the provider key
   stops an agent from using it, but the network should also stop the agent's
   machine from reaching the provider at all.

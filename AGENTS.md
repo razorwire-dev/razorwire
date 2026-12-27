@@ -169,6 +169,8 @@ unpack compressed bodies, and follow redirects. So under enforcement, in
 - `proxy::raw_reply_path` exempts endpoints whose replies clients read as
   raw bytes or text, never as a model's reply: paths ending in `/content`,
   `/audio/speech`, `/audio/transcriptions` and `/audio/translations`.
+- `proxy::is_assistants_path` finds Assistants API requests, which are
+  refused before they are sent on: a run's `required_action` is not checked.
 
 ### Loop guard
 
@@ -567,6 +569,15 @@ passed on unreadable bodies not labelled JSON, while the OpenAI SDKs read
 a stream whenever one was asked for, parse any successful reply, and
 follow redirects. Now the request decides, and unreadable, compressed and
 redirected replies are refused (see Streamed replies).
+
+v0.1.5 (not released yet) is a security fix. Under enforcement 0.1.4 passed
+on MCP approval requests and Responses API items of a kind it did not know,
+and forwarded the Assistants API, whose tool calls it never checked. For the
+release notes: Assistants requests now get 403 `endpoint_not_checked` under
+an enforced policy, unknown items are checked as tools named after their
+type, and the `args` of `shell`, `local_shell`, `apply_patch` and `computer`
+calls no longer have `type`, `id`, `call_id` and `status`. A deny rule that
+tests for one with `has()` silently stops matching, so say that plainly.
 
 The proxy is also on crates.io (`cargo install razorwire`): 0.1.0, 0.1.2
 (2026-11-25) and 0.1.3 (2026-11-26); 0.1.1 was skipped there, as it only

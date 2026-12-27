@@ -144,6 +144,61 @@ def test_every_responses_item_the_agent_acts_on_is_checked(binary, provider, tmp
     assert judged == [*CLIENT_RUN_ITEMS, *CLIENT_RUN_ITEMS, "read_file", "read_file"]
 
 
+ASSISTANTS_REQUESTS = [
+    ("POST", "/v1/threads/runs"),
+    ("POST", "/v1/threads/thread_1/runs"),
+    ("GET", "/v1/threads/thread_1/runs/run_1"),
+    ("GET", "/v1/threads/thread_1/runs/run_1/steps"),
+    ("POST", "/v1/threads/thread_1/runs/run_1/submit_tool_outputs"),
+    # The same endpoint, spelled so that a plain comparison misses it.
+    ("POST", "/v1/%74hreads/thread_1/runs"),
+    ("POST", "/v1/THREADS/thread_1/runs/"),
+    ("POST", "/v1/x/../threads/thread_1/runs"),
+    ("POST", "/v1%2Fthreads%2Fthread_1%2Fruns"),
+]
+
+
+def send(proxy, method, path, stream=False):
+    """The status and body of a request made without an SDK."""
+    import urllib.error
+    import urllib.request
+
+    body = json.dumps({"assistant_id": "asst_1", "stream": stream}).encode() if method == "POST" else None
+    request = urllib.request.Request(
+        proxy.url + path, data=body, method=method, headers={"content-type": "application/json"}
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=10) as reply:
+            return reply.status, reply.read().decode()
+    except urllib.error.HTTPError as refused:
+        return refused.code, refused.read().decode()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(("method", "path"), ASSISTANTS_REQUESTS)
+def test_the_assistants_api_is_refused_under_a_policy(proxy, provider, method, path, stream):
+    status, body = send(proxy, method, path, stream)
+    assert "db_drop" not in body
+    assert (status, json.loads(body)["error"]["code"]) == (403, "endpoint_not_checked")
+    assert "Assistants" in json.loads(body)["error"]["message"]
+    assert provider.requests == [], "it is not sent on"
+    [refusal] = [event for event in proxy.audit() if event.get("event") == "request_refused"]
+    assert refusal["path"] == path
+
+
+@pytest.mark.parametrize("mode", ["shadow", None])
+def test_the_assistants_api_passes_when_no_policy_is_enforced(binary, provider, tmp_path, mode):
+    policy = None
+    if mode:
+        policy = tmp_path / "policy.yaml"
+        policy.write_text(DENY_ALL_BUT_READS.replace("mode: enforce", f"mode: {mode}"))
+    with Proxy(policy=policy and str(policy), upstream=provider.url, binary=binary) as proxy:
+        for stream in (False, True):
+            status, body = send(proxy, "POST", "/v1/threads/thread_1/runs", stream)
+            assert status == 200 and "db_drop" in body
+
+
 def test_a_live_stream(proxy):
     client = proxy.openai_client(agent="ops-bot", max_retries=0)
     stream = ask(client, 'Working on it.\nCALL db_drop {"database": "production"}', stream=True)
