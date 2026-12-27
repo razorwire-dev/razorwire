@@ -517,15 +517,21 @@ mod tests {
         .await;
         assert!(cut_short.is_err());
         assert_eq!(approvals.list_parked()[0]["id"], id);
-        // The log entries are written by a task of their own.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let names: Vec<String> = audit
-            .events()
-            .await
-            .unwrap()
-            .iter()
-            .filter_map(|e| e["event"].as_str().map(str::to_owned))
-            .collect();
+        // The log entries are written by a task of their own, so wait for both.
+        let mut names: Vec<String> = Vec::new();
+        for _ in 0..500 {
+            names = audit
+                .events()
+                .await
+                .unwrap()
+                .iter()
+                .filter_map(|e| e["event"].as_str().map(str::to_owned))
+                .collect();
+            if names.len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         assert_eq!(names, ["approval_abandoned", "approval_parked"]);
     }
 
