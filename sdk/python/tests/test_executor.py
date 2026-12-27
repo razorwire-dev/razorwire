@@ -1,5 +1,6 @@
 import json
 import threading
+import time
 import urllib.error
 import urllib.request
 
@@ -180,9 +181,11 @@ def test_the_server_cuts_off_slow_clients_and_caps_workers():
     try:
         # Fill every worker with a client that sends nothing.
         idle = [socket.create_connection(httpd.server_address) for _ in range(module.MAX_WORKERS)]
-        import time
-
-        time.sleep(0.3)
+        # Wait until the server has taken them all, however slow the machine.
+        deadline = time.monotonic() + 10
+        while httpd._slots._value and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert httpd._slots._value == 0, "every worker is busy"
         extra = socket.create_connection(httpd.server_address)
         extra.settimeout(5)
         assert extra.recv(1) == b"", "a connection beyond the workers is closed at once"

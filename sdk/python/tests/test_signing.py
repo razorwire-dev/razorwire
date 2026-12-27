@@ -24,11 +24,16 @@ def test_headers_in_any_case_and_str_bodies():
     verify(bytes.fromhex(KEY), BODY, headers)
 
 
+def last_digit_changed(signature):
+    """The signature with a different last hex digit, whatever it ended in."""
+    return signature[:-1] + ("1" if signature.endswith("0") else "0")
+
+
 @pytest.mark.parametrize(
     "change",
     [
         lambda h, b: (h, b + b" "),
-        lambda h, b: ({**h, SIGNATURE_HEADER: h[SIGNATURE_HEADER][:-1] + "0"}, b),
+        lambda h, b: ({**h, SIGNATURE_HEADER: last_digit_changed(h[SIGNATURE_HEADER])}, b),
         lambda h, b: ({**h, SIGNATURE_HEADER: h[SIGNATURE_HEADER][3:]}, b),
         lambda h, b: ({TIMESTAMP_HEADER: h[TIMESTAMP_HEADER]}, b),
         lambda h, b: ({SIGNATURE_HEADER: h[SIGNATURE_HEADER]}, b),
@@ -40,6 +45,11 @@ def test_anything_changed_is_refused(change):
     headers, body = change(sign(KEY, BODY), BODY)
     with pytest.raises(SignatureError):
         verify(KEY, body, headers)
+
+
+def test_the_last_digit_always_changes():
+    for digit in "0123456789abcdef":
+        assert last_digit_changed("v1=" + digit) != "v1=" + digit
 
 
 def test_another_key_is_refused():
