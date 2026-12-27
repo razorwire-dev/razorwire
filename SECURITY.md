@@ -80,10 +80,13 @@ and to make tampering visible.
   before approving.
 - **Tool calls that never pass through it.** Tools the agent runs without
   asking the model, and tools the provider runs itself (web search, code
-  interpreter, remote MCP), are not checked. The Responses API's built-in
-  tools that the agent's own client carries out are checked as tools named
-  `apply_patch`, `shell`, `local_shell` and `computer`, with the whole
-  item as `args`; under `default: allow` they pass unless a rule matches.
+  interpreter, remote MCP that needs no approval), are not checked. The
+  Responses API's built-in tools that the agent's own client carries out are
+  checked as tools named after their type, such as `apply_patch`, `shell`,
+  `local_shell` and `computer`, with the item's own fields as `args`. So is
+  any kind of output item Razorwire does not know. An MCP approval request is
+  checked as the MCP tool it asks for. Under `default: allow` all of these
+  pass unless a rule matches.
 - **An agent that can still reach the provider.** Holding the provider key
   stops an agent from using it, but the network should also stop the agent's
   machine from reaching the provider at all.

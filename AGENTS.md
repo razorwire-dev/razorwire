@@ -386,8 +386,10 @@ Unicode direction marks are escaped as `\uXXXX` in every line.
   `previous_response_id`, only the turns in the request are counted. In
   shadow mode nothing is blocked, so `run.blocked` stays 0.
 - **Coverage.** Only OpenAI-compatible payloads are understood. Tools the
-  provider runs itself (web search, code interpreter) and the Responses API's
-  computer and shell calls are not checked.
+  provider runs itself (web search, code interpreter) are not checked. In a
+  Responses API reply, `openai.rs` lists the item types known to be harmless;
+  any other item is checked as a tool named after its type, so a new harmless
+  type has to be added to the list or `default: deny` blocks it.
 - **Approvals hold the whole response.** Waiting calls live in memory; a
   restart drops them and the waiting request fails. Parked calls survive.
 - **Rollback trusts reported results.** An undo built from `result` uses

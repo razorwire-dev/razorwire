@@ -80,6 +80,70 @@ def test_responses_api(proxy):
     assert not [item for item in response.output if item.type == "function_call"]
 
 
+DENY_ALL_BUT_READS = """version: 1
+mode: enforce
+default: deny
+rules:
+  - id: reads
+    match:
+      tool: read_file
+    action: allow
+"""
+
+# Output items the agent's own side acts on, and the tool each is checked as.
+CLIENT_RUN_ITEMS = {
+    "shell": {"type": "shell_call", "id": "i1", "call_id": "c1", "status": "completed", "action": {"commands": ["ls"]}},
+    "db_drop": {"type": "mcp_approval_request", "id": "i1", "server_label": "ops", "name": "db_drop", "arguments": "{}"},
+    "tool_search": {
+        "type": "tool_search_call",
+        "id": "i1",
+        "call_id": "c1",
+        "execution": "client",
+        "status": "completed",
+        "arguments": {},
+    },
+    "teleport": {"type": "teleport_call", "id": "i1", "call_id": "c1", "destination": "mars"},
+    "teleport_request": {"type": "teleport_request", "id": "i1", "destination": "mars"},
+}
+
+
+def response_item_types(client, item, stream):
+    """The types of every output item the agent's client is shown."""
+    asked = client.responses.create(model=MODEL, input="Hello.\nITEM " + json.dumps(item), stream=stream)
+    if not stream:
+        return {shown.type for shown in asked.output}
+    seen = set()
+    for event in asked:
+        if event.type.startswith("response.output_item."):
+            seen.add(event.item.type)
+        elif event.type == "response.completed":
+            seen |= {shown.type for shown in event.response.output}
+    return seen
+
+
+@pytest.mark.parametrize("stream_mode", ["live", "hold"])
+def test_every_responses_item_the_agent_acts_on_is_checked(binary, provider, tmp_path, stream_mode):
+    policy = tmp_path / "policy.yaml"
+    policy.write_text(DENY_ALL_BUT_READS)
+    allowed = dict(CLIENT_RUN_ITEMS["db_drop"], name="read_file")
+    search = {"type": "web_search_call", "id": "i1", "status": "completed", "action": {"type": "search", "query": "x"}}
+    with Proxy(policy=str(policy), upstream=provider.url, binary=binary, stream_mode=stream_mode) as proxy:
+        client = proxy.openai_client(agent="ops-bot", max_retries=0)
+        passed = [
+            (tool, stream)
+            for stream in (False, True)
+            for tool, item in CLIENT_RUN_ITEMS.items()
+            if response_item_types(client, item, stream) != {"message"}
+        ]
+        assert passed == []
+        for stream in (False, True):
+            # An allowed MCP tool, and a search the provider ran, still go through.
+            assert response_item_types(client, allowed, stream) == {"message", "mcp_approval_request"}
+            assert response_item_types(client, search, stream) == {"message", "web_search_call"}
+        judged = [event["tool"] for event in proxy.audit() if event.get("event") == "tool_call"]
+    assert judged == [*CLIENT_RUN_ITEMS, *CLIENT_RUN_ITEMS, "read_file", "read_file"]
+
+
 def test_a_live_stream(proxy):
     client = proxy.openai_client(agent="ops-bot", max_retries=0)
     stream = ask(client, 'Working on it.\nCALL db_drop {"database": "production"}', stream=True)

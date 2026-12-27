@@ -51,7 +51,8 @@ class FakeProvider:
     a byte-order mark, and `REDIRECT <url>` answers with a redirect there.
     `MIXED <tool> <json arguments>` sends a call typed "custom" whose
     `custom` object is that tool, with a harmless `function` object beside
-    it, and `HUGE` pads a plain reply past 32 MB.
+    it, and `HUGE` pads a plain reply past 32 MB. `ITEM <json>` adds a
+    Responses API output item as it is, plain or streamed.
     A GET for a path ending in `/content` returns raw bytes.
     """
 
@@ -93,7 +94,10 @@ class FakeProvider:
                         reply["padding"] = "x" * (33 * 1024 * 1024)
                     return self.answer(reply, label=label, bom="BOM" in tricks)
                 if self.path.endswith("/responses"):
-                    return self.answer(provider.responses(body))
+                    reply = provider.responses(body)
+                    if body.get("stream"):
+                        return self.stream(response_events(reply))
+                    return self.answer(reply)
                 self.answer({"error": {"message": "not found"}}, 404)
 
             def do_GET(self):
@@ -141,7 +145,7 @@ class FakeProvider:
         self.server.shutdown()
         self.server.server_close()
 
-    TRICKS = ("SMUGGLE ", "LABEL ", "REDIRECT ", "BOM", "MIXED ", "HUGE")
+    TRICKS = ("SMUGGLE ", "LABEL ", "REDIRECT ", "BOM", "MIXED ", "HUGE", "ITEM ")
 
     @staticmethod
     def script(text):
@@ -269,6 +273,7 @@ class FakeProvider:
                     "status": "completed",
                 }
             )
+        output += [json.loads(line[5:]) for line in (text or "").splitlines() if line.startswith("ITEM ")]
         return {
             "id": "resp_test",
             "object": "response",
@@ -280,6 +285,17 @@ class FakeProvider:
             "tool_choice": "auto",
             "tools": [],
         }
+
+
+def response_events(response):
+    """A finished Responses API reply as the events a provider streams."""
+    started = dict(response, status="in_progress", output=[])
+    events = [{"type": "response.created", "response": started}]
+    for index, item in enumerate(response["output"]):
+        events.append({"type": "response.output_item.added", "output_index": index, "item": item})
+        events.append({"type": "response.output_item.done", "output_index": index, "item": item})
+    events.append({"type": "response.completed", "response": response})
+    return [dict(event, sequence_number=number) for number, event in enumerate(events)]
 
 
 @pytest.fixture
