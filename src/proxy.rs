@@ -390,18 +390,22 @@ pub async fn forward(
         .policy
         .as_ref()
         .is_some_and(|policy| policy.mode() == Mode::Enforce);
-    if enforcing && is_assistants_path(path) {
+    // An enforced policy forwards only endpoints known to be safe or checked.
+    let endpoint = known_endpoint(&method, uri.path());
+    if enforcing && endpoint.is_none() {
+        let reason = endpoint_refused(&method, uri.path());
         state
             .record(
                 Some(request_id),
-                json!({ "event": "request_refused", "path": uri.path(), "reason": ASSISTANTS_REFUSED }),
+                json!({
+                    "event": "request_refused",
+                    "method": method.as_str(),
+                    "path": uri.path(),
+                    "reason": reason,
+                }),
             )
             .await;
-        return refuse(
-            StatusCode::FORBIDDEN,
-            "endpoint_not_checked",
-            ASSISTANTS_REFUSED,
-        );
+        return refuse(StatusCode::FORBIDDEN, "endpoint_not_checked", &reason);
     }
     let Ok(permit) = state.in_flight.clone().try_acquire_owned() else {
         let mut response = refuse(
@@ -484,7 +488,7 @@ pub async fn forward(
             // surrogate escape such as "\ud800", which JavaScript writes)
             // would otherwise reset them to zero, and the loop guard,
             // budget and three-strikes rules would never fire.
-            if enforcing && !body.is_empty() && carries_conversation(uri.path()) {
+            if enforcing && !body.is_empty() && endpoint == Some(Endpoint::Conversation) {
                 let message = "razorwire could not read this request as JSON, so it cannot \
                                check the run it belongs to. It was not sent on.";
                 state
@@ -538,7 +542,11 @@ pub async fn forward(
 
     // The provider's labels are not trusted under enforcement: clients act on
     // what they asked for and on what they can read, not on the label.
-    let raw = raw_reply_path(uri.path());
+    let raw = if enforcing {
+        endpoint == Some(Endpoint::Raw)
+    } else {
+        raw_reply_path(uri.path())
+    };
     if enforced.is_some() && !raw {
         // OpenAI's SDKs follow redirects, so the agent would fetch its reply
         // from wherever the provider points, past every check here.
@@ -625,6 +633,13 @@ pub async fn forward(
                 return refuse(StatusCode::BAD_GATEWAY, "upstream_incomplete", &message);
             }
         };
+
+        // A batch started without Razorwire, or before the policy was
+        // enforced, leaves its replies in a file.
+        if enforced.is_some() && raw && holds_batch_replies(&bytes) {
+            let reason = "it is a batch's results, whose tool calls are not checked";
+            return refuse_response(&state, request_id, uri.path(), reason).await;
+        }
 
         match serde_json::from_slice::<Value>(&bytes) {
             Ok(mut response) => {
@@ -1272,6 +1287,286 @@ fn is_encoded(headers: &HeaderMap) -> bool {
         })
 }
 
+/// What Razorwire does with an endpoint it forwards under an enforced policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Endpoint {
+    /// The request carries the conversation a run is counted from, so it must
+    /// be readable, and the reply is read and checked.
+    Conversation,
+    /// The reply is read and checked for tool calls, and must be readable.
+    Read,
+    /// Clients read the reply as raw bytes or plain text, never as a model's
+    /// reply, so it may come back in any form.
+    Raw,
+}
+
+/// Every endpoint forwarded under an enforced policy; anything else is
+/// refused. `{id}` is any one segment that `is_plain_id` accepts, and
+/// `{model}` one that may also hold an escaped slash.
+///
+/// Add one only when its reply cannot hold a tool call for the agent to run,
+/// or holds it in a shape `openai::inspect_response` finds, and when it does
+/// not hand out a key that works without Razorwire. Keep the list in
+/// SECURITY.md the same.
+const ENDPOINTS: [(&[&str], &[&str], Endpoint); 22] = [
+    (&["POST"], &["chat", "completions"], Endpoint::Conversation),
+    (
+        &["GET", "POST", "DELETE"],
+        &["chat", "completions", "{id}"],
+        Endpoint::Read,
+    ),
+    (&["POST"], &["completions"], Endpoint::Read),
+    (&["POST"], &["responses"], Endpoint::Conversation),
+    (&["POST"], &["responses", "compact"], Endpoint::Conversation),
+    (&["POST"], &["responses", "input_tokens"], Endpoint::Read),
+    (&["GET", "DELETE"], &["responses", "{id}"], Endpoint::Read),
+    (&["POST"], &["responses", "{id}", "cancel"], Endpoint::Read),
+    (&["POST"], &["embeddings"], Endpoint::Read),
+    (&["POST"], &["moderations"], Endpoint::Read),
+    (&["GET"], &["models"], Endpoint::Read),
+    (&["GET"], &["models", "{model}"], Endpoint::Read),
+    (&["GET"], &["models", "{id}", "{id}"], Endpoint::Read),
+    (&["GET", "POST"], &["files"], Endpoint::Read),
+    (&["GET", "DELETE"], &["files", "{id}"], Endpoint::Read),
+    (&["GET"], &["files", "{id}", "content"], Endpoint::Raw),
+    (&["POST"], &["images", "generations"], Endpoint::Read),
+    (&["POST"], &["images", "edits"], Endpoint::Read),
+    (&["POST"], &["images", "variations"], Endpoint::Read),
+    (&["POST"], &["audio", "speech"], Endpoint::Raw),
+    (&["POST"], &["audio", "transcriptions"], Endpoint::Raw),
+    (&["POST"], &["audio", "translations"], Endpoint::Raw),
+];
+
+/// What may stand before an endpoint: nothing, OpenAI's `/v1`, and the bases
+/// of OpenAI-compatible providers and Azure. Listed rather than guessed, so
+/// that an unknown path ending like a known one is not taken for it. Any
+/// other base belongs in `UPSTREAM_URL`.
+const BASES: [&[&str]; 9] = [
+    &[],
+    &["v1"],
+    &["openai"],
+    &["openai", "v1"],
+    &["api", "v1"],
+    &["inference", "v1"],
+    &["v1beta", "openai"],
+    &["deployments", "{id}"],
+    &["openai", "deployments", "{id}"],
+];
+
+/// The endpoint a request is for, if Razorwire knows it. Fixed parts of the
+/// path must be written out plainly, in any case; empty segments are skipped.
+/// So the provider cannot take a path that is known here for another one.
+fn known_endpoint(method: &Method, path: &str) -> Option<Endpoint> {
+    let segments: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    let fits = |base: &[&str], endpoint: &[&str]| {
+        base.len() + endpoint.len() == segments.len()
+            && base
+                .iter()
+                .chain(endpoint)
+                .zip(&segments)
+                .all(|(want, segment)| match *want {
+                    "{id}" => is_plain_id(&percent_decoded(segment.as_bytes())),
+                    "{model}" => percent_decoded(segment.as_bytes())
+                        .split(|byte| *byte == b'/')
+                        .all(is_plain_id),
+                    want => segment.eq_ignore_ascii_case(want),
+                })
+    };
+    ENDPOINTS
+        .iter()
+        .find(|(methods, endpoint, _)| {
+            // A browser asks with OPTIONS before it sends the request itself.
+            (methods.contains(&method.as_str()) || method == Method::OPTIONS)
+                && BASES.iter().any(|base| fits(base, endpoint))
+        })
+        .map(|(_, _, kind)| *kind)
+}
+
+/// Whether a decoded path segment can only be a name: nothing in it that
+/// could end the segment, climb out of it, or be decoded once more.
+fn is_plain_id(id: &[u8]) -> bool {
+    id.iter().any(|byte| *byte != b'.')
+        && id
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:~@+=,".contains(byte))
+}
+
+/// Why a request to an endpoint that is not known was refused.
+fn endpoint_refused(method: &Method, path: &str) -> String {
+    if is_assistants_path(path) {
+        return ASSISTANTS_REFUSED.into();
+    }
+    let shown: String = path.chars().take(200).collect();
+    format!(
+        "Razorwire does not know {method} {shown} as an endpoint it can check, so it does not \
+         forward it while a policy is enforced. SECURITY.md lists the endpoints it forwards and \
+         how to ask for one to be added. A provider whose paths start differently needs that \
+         part in UPSTREAM_URL."
+    )
+}
+
+/// Whether a file holds model replies from a batch, read every way the
+/// agent's client might read it: as UTF-8 and, where Python's `json.loads`
+/// would take it so, as UTF-16 or UTF-32.
+///
+/// A batch result is a value whose `response` is an object. `custom_id` is
+/// not needed, because an agent can read the reply without it, and a key may
+/// be spelled with escapes, so keys are only looked for once parsed.
+fn holds_batch_replies(file: &[u8]) -> bool {
+    if text_holds_batch_replies(&String::from_utf8_lossy(file)) {
+        return true;
+    }
+    python_json_text(file).is_some_and(|text| text_holds_batch_replies(&text))
+}
+
+/// Whether text holds a batch reply: as JSON values one after another,
+/// however they are laid out, or line by line. A line, or the whole text,
+/// that looks like JSON but cannot be read here, which a more lenient parser
+/// might read (`NaN`, a lone surrogate, deep nesting), counts if it has a
+/// `"response"` key.
+fn text_holds_batch_replies(text: &str) -> bool {
+    let whole = json_trimmed(text);
+    let mut unreadable = false;
+    for value in serde_json::Deserializer::from_str(whole).into_iter::<Value>() {
+        match value {
+            Ok(value) if is_batch_reply(&value) => return true,
+            Ok(_) => {}
+            Err(_) => {
+                unreadable = true;
+                break;
+            }
+        }
+    }
+    // Lines are checked even when the whole text reads, because a break
+    // that Python's `splitlines` honours may stand inside a JSON string.
+    for line in text.split(is_line_break) {
+        let line = json_trimmed(line);
+        if line.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<Value>(line) {
+            Ok(value) if is_batch_reply(&value) => return true,
+            Ok(_) => {}
+            Err(_) if looks_like_json(line) && names_response(line) => return true,
+            Err(_) => {}
+        }
+    }
+    unreadable && looks_like_json(whole) && names_response(whole)
+}
+
+/// An object whose `response` is an object, or an array holding one.
+fn is_batch_reply(value: &Value) -> bool {
+    let reply = |value: &Value| value.get("response").is_some_and(Value::is_object);
+    match value {
+        Value::Array(items) => items.iter().any(reply),
+        _ => reply(value),
+    }
+}
+
+/// Where Python's `str.splitlines` ends a line.
+fn is_line_break(c: char) -> bool {
+    matches!(
+        c,
+        '\n' | '\r'
+            | '\u{0b}'
+            | '\u{0c}'
+            | '\u{1c}'
+            | '\u{1d}'
+            | '\u{1e}'
+            | '\u{85}'
+            | '\u{2028}'
+            | '\u{2029}'
+    )
+}
+
+/// The text without the JSON whitespace and byte-order marks around it.
+fn json_trimmed(text: &str) -> &str {
+    text.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{feff}'))
+}
+
+fn looks_like_json(text: &str) -> bool {
+    text.starts_with(['{', '[']) && text.ends_with(['}', ']'])
+}
+
+/// Whether the text has a `"response"` key once `\u` escapes are undone.
+fn names_response(text: &str) -> bool {
+    let text = json_escapes_undone(text);
+    text.match_indices("\"response\"").any(|(at, key)| {
+        text[at + key.len()..]
+            .trim_start_matches([' ', '\t', '\n', '\r'])
+            .starts_with(':')
+    })
+}
+
+/// The text with each `\uXXXX` escape replaced by the character it stands
+/// for, or by U+FFFD where it stands for none.
+fn json_escapes_undone(text: &str) -> String {
+    let mut undone = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("\\u") {
+        undone.push_str(&rest[..at]);
+        let hex = rest
+            .get(at + 2..at + 6)
+            .filter(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        match hex.and_then(|hex| u32::from_str_radix(hex, 16).ok()) {
+            Some(code) => {
+                undone.push(char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER));
+                rest = &rest[at + 6..];
+            }
+            None => {
+                undone.push_str("\\u");
+                rest = &rest[at + 2..];
+            }
+        }
+    }
+    undone.push_str(rest);
+    undone
+}
+
+/// The file as Python's `json.loads` reads bytes that are not UTF-8, as the
+/// `.json()` of an OpenAI SDK reply does: UTF-16 or UTF-32, told by a
+/// byte-order mark or by where the zero bytes are (`json.detect_encoding`).
+/// `None` when Python would read it as UTF-8.
+fn python_json_text(file: &[u8]) -> Option<String> {
+    // (bytes per unit, big-endian, bytes of byte-order mark)
+    let (width, big, mark) = match file {
+        [0, 0, 0xfe, 0xff, ..] => (4, true, 4),
+        [0xff, 0xfe, 0, 0, ..] => (4, false, 4),
+        [0xfe, 0xff, ..] => (2, true, 2),
+        [0xff, 0xfe, ..] => (2, false, 2),
+        [0, second, _, _, ..] => (if *second == 0 { 4 } else { 2 }, true, 0),
+        [_, 0, third, fourth, ..] => (if *third == 0 && *fourth == 0 { 4 } else { 2 }, false, 0),
+        [0, _] => (2, true, 0),
+        [_, 0] => (2, false, 0),
+        _ => return None,
+    };
+    let body = file.get(mark..).unwrap_or_default();
+    if width == 2 {
+        let units = body.as_chunks::<2>().0.iter().map(|&unit| {
+            if big {
+                u16::from_be_bytes(unit)
+            } else {
+                u16::from_le_bytes(unit)
+            }
+        });
+        Some(
+            char::decode_utf16(units)
+                .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+                .collect(),
+        )
+    } else {
+        let chars = body.as_chunks::<4>().0.iter().map(|&unit| {
+            let code = if big {
+                u32::from_be_bytes(unit)
+            } else {
+                u32::from_le_bytes(unit)
+            };
+            char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER)
+        });
+        Some(chars.collect())
+    }
+}
+
 const ASSISTANTS_REFUSED: &str = "Razorwire does not check the tool calls of the Assistants API \
     (/threads), so it does not forward them while a policy is enforced. Use chat completions or \
     responses instead.";
@@ -1311,16 +1606,9 @@ fn percent_decoded(text: &[u8]) -> Vec<u8> {
     decoded
 }
 
-/// Endpoints whose replies clients read as raw bytes or plain text, never as
-/// a model's reply: file and media content, speech, and transcripts. Under
-/// enforcement these may come back in any form; every other reply must be
-/// one Razorwire can read.
-/// Endpoints whose request carries the conversation a run is counted from.
-fn carries_conversation(path: &str) -> bool {
-    let path = path.trim_end_matches('/').to_ascii_lowercase();
-    path.ends_with("/chat/completions") || path.ends_with("/responses")
-}
-
+/// Endpoints whose replies clients read as raw bytes or plain text: file and
+/// media content, speech, and transcripts. Used when no policy is enforced
+/// and any endpoint is forwarded; otherwise `ENDPOINTS` says.
 fn raw_reply_path(path: &str) -> bool {
     let path = path.trim_end_matches('/').to_ascii_lowercase();
     [
@@ -1530,6 +1818,180 @@ mod tests {
             "/v1/contents",
         ] {
             assert!(!raw_reply_path(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn only_listed_endpoints_are_known() {
+        use Endpoint::{Conversation, Raw, Read};
+        for (method, path, kind) in [
+            ("POST", "/v1/chat/completions", Conversation),
+            ("POST", "//V1/Chat//completions/", Conversation),
+            ("POST", "/responses", Conversation),
+            ("POST", "/v1/responses/compact", Conversation),
+            ("POST", "/v1/responses/input_tokens", Read),
+            ("GET", "/v1/responses/compact", Read),
+            ("GET", "/v1/chat/completions/content", Read),
+            ("GET", "/v1/files/content", Read),
+            ("GET", "/v1/files/file-1/content", Raw),
+            ("GET", "/v1/models/ft:gpt-test:org::id", Read),
+            ("GET", "/v1/models/openai%2Fgpt-oss-120b", Read),
+            ("GET", "/v1/models/openai/gpt-oss-120b", Read),
+            (
+                "POST",
+                "/openai/deployments/gpt-4.1/chat/completions",
+                Conversation,
+            ),
+            ("POST", "/openai/deployments/tts/audio/speech", Raw),
+            ("OPTIONS", "/v1/embeddings", Read),
+        ] {
+            let method = Method::from_bytes(method.as_bytes()).unwrap();
+            assert_eq!(known_endpoint(&method, path), Some(kind), "{method} {path}");
+        }
+        for (method, path) in [
+            ("GET", "/"),
+            ("GET", "/v1"),
+            ("PUT", "/v1/chat/completions"),
+            ("GET", "/v1/chat/completions"),
+            ("HEAD", "/v1/files/file-1/content"),
+            ("OPTIONS", "/v1/batches"),
+            ("POST", "/v2/chat/completions"),
+            ("POST", "/v1/v1/chat/completions"),
+            ("POST", "/v1/threads/files"),
+            ("GET", "/v1/containers/c/files/f/content"),
+            ("GET", "/v1/vector_stores/v/files/f"),
+            ("POST", "/v1/chat%2Fcompletions"),
+            ("POST", "/v1/%63hat/completions"),
+            ("POST", "/v1/chat/completions;x"),
+            // An id is one plain name, however it is decoded.
+            ("GET", "/v1/files/."),
+            ("GET", "/v1/files/.."),
+            ("GET", "/v1/files/%2e%2E"),
+            ("GET", "/v1/files/a%2Fcontent"),
+            ("GET", "/v1/files/a%252Fcontent"),
+            ("GET", "/v1/files/a%5Ccontent"),
+            ("GET", "/v1/files/a\\content"),
+            ("GET", "/v1/files/..;"),
+            ("GET", "/v1/files/a%3Fb"),
+            ("GET", "/v1/files/a%00"),
+            ("GET", "/v1/files/100%"),
+            ("GET", "/v1/models/..%2Fbatches"),
+            ("GET", "/v1/models/a%2F%2e%2e%2F%2e%2e%2Fbatches"),
+            ("GET", "/v1/models/a%2F"),
+            ("GET", "/v1/models/a/../../batches"),
+            ("POST", "/openai/deployments/..%2f..%2fthreads/completions"),
+        ] {
+            let method = Method::from_bytes(method.as_bytes()).unwrap();
+            assert_eq!(known_endpoint(&method, path), None, "{method} {path}");
+        }
+    }
+
+    #[test]
+    fn a_known_path_is_the_path_the_provider_gets() {
+        // The path is judged as the agent wrote it but sent as a parsed URL,
+        // so parsing must not turn a known path into another.
+        for (methods, endpoint, _) in ENDPOINTS {
+            for base in BASES {
+                let path = format!("/{}", [base, endpoint].concat().join("/"));
+                for id in ["a-1", "..a", "a%2Eb", "x:y@z", "a%7Eb"] {
+                    let path = path.replace("{id}", id).replace("{model}", id);
+                    let method = Method::from_bytes(methods[0].as_bytes()).unwrap();
+                    assert!(known_endpoint(&method, &path).is_some(), "{path}");
+                    let sent = reqwest::Url::parse(&format!("https://x.test/base{path}")).unwrap();
+                    assert_eq!(sent.path(), format!("/base{path}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_security_page_lists_every_known_endpoint() {
+        let page = include_str!("../SECURITY.md");
+        for (methods, endpoint, _) in ENDPOINTS {
+            let path = endpoint
+                .join("/")
+                .replace("models/{id}/{id}", "models/{model}");
+            let row = format!("| `/{path}` | {} |", methods.join(", "));
+            assert!(page.contains(&row), "SECURITY.md has no row: {row}");
+        }
+        for base in BASES.iter().filter(|base| !base.is_empty()) {
+            let base = format!("`/{}`", base.join("/"));
+            assert!(page.contains(&base), "SECURITY.md does not name {base}");
+        }
+    }
+
+    #[test]
+    fn batch_results_are_told_from_other_files() {
+        let reply = r#"{"id":"b","custom_id":"c","response":{"body":{}},"error":null}"#;
+        let failed = r#"{"id":"b","custom_id":"c","response":null,"error":{}}"#;
+        // Python reads both of these; serde_json reads neither.
+        let surrogate = r#"{"custom_id":"c","response":{"body":"\ud800"}}"#;
+        let marked = format!("\u{feff}{reply}");
+        let pretty = "{\n  \"id\": \"b\",\n  \"response\": {\n    \"body\": {}\n  }\n}\n";
+        for file in [
+            reply.to_string(),
+            format!("{failed}\r\n{reply}\r\n"),
+            format!("{failed}\r{reply}"),
+            surrogate.into(),
+            marked,
+            // An agent can read a reply without a custom_id.
+            r#"{"response":{"body":{}}}"#.into(),
+            // Keys spelled with escapes, which every JSON parser undoes.
+            reply.replace("custom_id", "custom\\u005fid"),
+            reply.replace("\"response\"", "\"\\u0072esponse\""),
+            // Laid out over many lines, one value or several, or in an array.
+            pretty.into(),
+            format!("{pretty}{pretty}"),
+            format!("[{reply}]"),
+            // Python also reads NaN; the escape is undone before looking.
+            pretty
+                .replace("{}", "{\"n\": NaN}")
+                .replace("response", "\\u0072esponse"),
+            // Breaks that Python's splitlines honours.
+            format!("plain text\u{1c}{reply}"),
+            format!("plain text\u{2028}{reply}"),
+        ] {
+            assert!(holds_batch_replies(file.as_bytes()), "{file}");
+        }
+        // Python's json.loads reads bytes as UTF-16 or UTF-32 when the
+        // zero bytes or a byte-order mark say so.
+        let utf16_le: Vec<u8> = reply.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let utf16_be: Vec<u8> = [0xfe, 0xff]
+            .into_iter()
+            .chain(reply.encode_utf16().flat_map(u16::to_be_bytes))
+            .collect();
+        let utf32_be: Vec<u8> = reply
+            .chars()
+            .flat_map(|c| u32::from(c).to_be_bytes())
+            .collect();
+        let utf32_le: Vec<u8> = [0xff, 0xfe, 0, 0]
+            .into_iter()
+            .chain(reply.chars().flat_map(|c| u32::from(c).to_le_bytes()))
+            .collect();
+        for file in [utf16_le, utf16_be, utf32_be, utf32_le] {
+            assert!(holds_batch_replies(&file), "{file:?}");
+        }
+        for file in [
+            "",
+            failed,
+            r#"{"custom_id":"c","method":"POST","url":"/v1/responses","body":{}}"#,
+            r#"{"response":"yes"}"#,
+            "{\"a\":1}\n{\"response\":\"yes\"}\n",
+            r#"{"text":"a \"custom_id\" and a \"response\": here"}"#,
+            "custom_id,response\n1,yes",
+            "fn main() {\n    let response = \"response\";\n}",
+            // Unreadable, but with no response key: broken escapes are kept.
+            "{\"\\u12x4\\uffff\u{e9}\\ua\u{e9}\u{e9}\\u00\", x, \\u}",
+        ] {
+            assert!(!holds_batch_replies(file.as_bytes()), "{file}");
+        }
+        for file in [
+            &b"\x00\xff\n\xfe"[..],
+            b"\x00",
+            b"\xff\xfe",
+            b"\x00\x00\xfe\xff\x00",
+        ] {
+            assert!(!holds_batch_replies(file), "{file:?}");
         }
     }
 

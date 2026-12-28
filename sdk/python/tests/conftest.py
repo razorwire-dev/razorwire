@@ -54,12 +54,16 @@ class FakeProvider:
     it, and `HUGE` pads a plain reply past 32 MB. `ITEM <json>` adds a
     Responses API output item as it is, plain or streamed.
     A GET for a path ending in `/content` returns raw bytes.
+
+    Set `reply` to a JSON value to have every request answered with it,
+    whatever its path and body.
     """
 
     CONTENT = b"\x00raw file bytes\xff"
 
     def __init__(self):
         self.requests = []
+        self.reply = None
         provider = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -68,7 +72,10 @@ class FakeProvider:
 
             def do_POST(self):
                 length = int(self.headers.get("content-length") or 0)
-                body = json.loads(self.rfile.read(length) or b"{}")
+                sent = self.rfile.read(length)
+                if provider.reply is not None:
+                    return self.scripted(sent)
+                body = json.loads(sent or b"{}")
                 provider.requests.append({"path": self.path, "headers": dict(self.headers), "body": body})
                 if self.path.endswith("/chat/completions"):
                     tricks = provider.tricks(body)
@@ -102,7 +109,15 @@ class FakeProvider:
                     return self.answer(reply)
                 self.answer({"error": {"message": "not found"}}, 404)
 
+            def scripted(self, sent=None):
+                provider.requests.append({"path": self.path, "headers": dict(self.headers), "body": sent})
+                self.answer(provider.reply)
+
+            do_DELETE = do_OPTIONS = scripted
+
             def do_GET(self):
+                if provider.reply is not None:
+                    return self.scripted()
                 provider.requests.append({"path": self.path, "headers": dict(self.headers), "body": None})
                 if "/threads/" in self.path:
                     return self.run(stream=False)

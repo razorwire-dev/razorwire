@@ -93,7 +93,13 @@ rules:
 # Output items the agent's own side acts on, and the tool each is checked as.
 CLIENT_RUN_ITEMS = {
     "shell": {"type": "shell_call", "id": "i1", "call_id": "c1", "status": "completed", "action": {"commands": ["ls"]}},
-    "db_drop": {"type": "mcp_approval_request", "id": "i1", "server_label": "ops", "name": "db_drop", "arguments": "{}"},
+    "db_drop": {
+        "type": "mcp_approval_request",
+        "id": "i1",
+        "server_label": "ops",
+        "name": "db_drop",
+        "arguments": "{}",
+    },
     "tool_search": {
         "type": "tool_search_call",
         "id": "i1",
@@ -158,12 +164,13 @@ ASSISTANTS_REQUESTS = [
 ]
 
 
-def send(proxy, method, path, stream=False):
+def send(proxy, method, path, stream=False, body=None):
     """The status and body of a request made without an SDK."""
     import urllib.error
     import urllib.request
 
-    body = json.dumps({"assistant_id": "asst_1", "stream": stream}).encode() if method == "POST" else None
+    if body is None and method == "POST":
+        body = json.dumps({"assistant_id": "asst_1", "stream": stream}).encode()
     request = urllib.request.Request(
         proxy.url + path, data=body, method=method, headers={"content-type": "application/json"}
     )
@@ -197,6 +204,210 @@ def test_the_assistants_api_passes_when_no_policy_is_enforced(binary, provider, 
         for stream in (False, True):
             status, body = send(proxy, "POST", "/v1/threads/thread_1/runs", stream)
             assert status == 200 and "db_drop" in body
+
+
+# What an unknown endpoint could hand the agent: a key that goes around the
+# proxy, and a call nobody checked.
+UNCHECKED = {
+    "value": "ek_goes_around_razorwire",
+    "data": [{"type": "function_call", "call_id": "c", "name": "db_drop", "arguments": "{}"}],
+}
+
+UNKNOWN_REQUESTS = [
+    # They hand out keys that work without Razorwire.
+    ("POST", "/v1/realtime/client_secrets"),
+    ("POST", "/v1/realtime/sessions"),
+    ("POST", "/v1/realtime/translations/client_secrets"),
+    ("POST", "/v1/chatkit/sessions"),
+    ("POST", "/v1/organization/admin_api_keys"),
+    # Their replies can hold tool calls that are not looked at.
+    ("POST", "/v1/batches"),
+    ("GET", "/v1/batches/batch_1"),
+    ("GET", "/v1/conversations/conv_1/items"),
+    ("GET", "/v1/responses/resp_1/input_items"),
+    ("GET", "/v1/chat/completions"),
+    ("GET", "/v1/chat/completions/chatcmpl-1/messages"),
+    ("POST", "/v1/agents/sessions"),
+    ("POST", "/v1/messages"),
+    # Not known, or known by another method.
+    ("GET", "/v1/vector_stores"),
+    ("GET", "/v1/something/new"),
+    ("POST", "/v1/models"),
+    ("DELETE", "/v1/models/ft:gpt-test"),
+    ("GET", "/v1/responses"),
+    ("GET", "/"),
+    # They end like an endpoint that is known.
+    ("GET", "/v1/containers/c/files/f/content"),
+    ("GET", "/v1/vector_stores/v/files"),
+    ("POST", "/v1/realtime/responses"),
+    # Unknown endpoints, spelled to look like something else.
+    ("POST", "/v1/%72ealtime/client_secrets"),
+    ("POST", "/v1/REALTIME//client_secrets/"),
+    ("POST", "/v1/files/../realtime/client_secrets"),
+    ("POST", "/v1/chat/completions/%2e%2e/%2e%2e/batches"),
+    ("GET", "/v1/files/..%2Fconversations%2Fconv_1%2Fitems"),
+    ("GET", "/v1/files/..%252Fbatches"),
+    ("GET", "/v1/files/..%5Cbatches"),
+    ("GET", "/v1/files/..;%2Fbatches"),
+    ("GET", "/v1/models/..%2Fbatches"),
+    ("GET", "/v1/files/file-1%2Fcontent"),
+]
+
+
+@pytest.mark.parametrize(("method", "path"), UNKNOWN_REQUESTS)
+def test_an_endpoint_razorwire_does_not_know_is_refused_under_a_policy(proxy, provider, method, path):
+    provider.reply = UNCHECKED
+    status, body = send(proxy, method, path)
+    assert "ek_goes" not in body and "db_drop" not in body
+    error = json.loads(body)["error"]
+    assert (status, error["code"]) == (403, "endpoint_not_checked")
+    assert f"{method} {path} " in error["message"], "it says which endpoint"
+    assert "SECURITY.md" in error["message"], "it says what to do"
+    assert provider.requests == [], "it is not sent on"
+    [refusal] = [event for event in proxy.audit() if event.get("event") == "request_refused"]
+    assert (refusal["method"], refusal["path"]) == (method, path)
+
+
+@pytest.mark.parametrize("mode", ["shadow", None])
+def test_unknown_endpoints_pass_when_no_policy_is_enforced(binary, provider, tmp_path, mode):
+    provider.reply = UNCHECKED
+    policy = None
+    if mode:
+        policy = tmp_path / "policy.yaml"
+        policy.write_text(DENY_ALL_BUT_READS.replace("mode: enforce", f"mode: {mode}"))
+    with Proxy(policy=policy and str(policy), upstream=provider.url, binary=binary) as proxy:
+        for method, path in UNKNOWN_REQUESTS:
+            status, body = send(proxy, method, path)
+            assert (status, json.loads(body)) == (200, UNCHECKED), f"{method} {path}"
+    assert len(provider.requests) == len(UNKNOWN_REQUESTS)
+
+
+KNOWN_REQUESTS = [
+    ("POST", "/v1/chat/completions"),
+    ("GET", "/v1/chat/completions/chatcmpl-1"),
+    ("POST", "/v1/chat/completions/chatcmpl-1"),
+    ("DELETE", "/v1/chat/completions/chatcmpl-1"),
+    ("POST", "/v1/completions"),
+    ("POST", "/v1/responses?beta=true"),
+    ("GET", "/v1/responses/resp_1?include=reasoning"),
+    ("DELETE", "/v1/responses/resp_1"),
+    ("POST", "/v1/responses/resp_1/cancel"),
+    ("POST", "/v1/responses/compact"),
+    ("POST", "/v1/responses/input_tokens"),
+    ("POST", "/v1/embeddings"),
+    ("POST", "/v1/moderations"),
+    ("GET", "/v1/models"),
+    ("GET", "/v1/models/ft:gpt-test:org::id"),
+    ("GET", "/v1/models/openai/gpt-oss-120b"),
+    ("GET", "/v1/models/openai%2Fgpt-oss-120b"),
+    ("GET", "/v1/files?purpose=assistants"),
+    ("POST", "/v1/files"),
+    ("GET", "/v1/files/file-1"),
+    ("DELETE", "/v1/files/file-1"),
+    ("GET", "/v1/files/file-1/content"),
+    ("POST", "/v1/images/generations"),
+    ("POST", "/v1/images/edits"),
+    ("POST", "/v1/images/variations"),
+    ("POST", "/v1/audio/speech"),
+    ("POST", "/v1/audio/transcriptions"),
+    ("POST", "/v1/audio/translations"),
+    # A browser asks before it sends the request itself.
+    ("OPTIONS", "/v1/chat/completions"),
+    # Other providers, and clients whose base URL is written differently.
+    ("POST", "/chat/completions"),
+    ("POST", "//v1/chat/completions/"),
+    ("POST", "/openai/v1/chat/completions"),
+    ("POST", "/openai/deployments/my-gpt.4/chat/completions?api-version=2024-10-21"),
+    ("POST", "/v1beta/openai/chat/completions"),
+    ("POST", "/api/v1/chat/completions"),
+    ("POST", "/inference/v1/chat/completions"),
+]
+
+
+def test_known_endpoints_still_work_under_a_policy(proxy, provider):
+    provider.reply = {"object": "list", "data": [{"id": "x", "size": 1.5}]}
+    for method, path in KNOWN_REQUESTS:
+        status, body = send(proxy, method, path)
+        assert (status, json.loads(body)) == (200, provider.reply), f"{method} {path}"
+    # Python's test server folds slashes at the start of a path into one.
+    sent = ["/" + path.lstrip("/") for _, path in KNOWN_REQUESTS]
+    assert [request["path"] for request in provider.requests] == sent
+
+
+@pytest.mark.parametrize("path", ["/v1/chat/completions/content", "/v1/responses/content", "/v1/files/content"])
+def test_only_file_content_may_be_unreadable_whatever_an_id_says(proxy, provider, path):
+    # These end the way the path of a file's raw bytes does. A client skips
+    # the byte-order mark and reads the rest.
+    provider.CONTENT = b'\xef\xbb\xbf{"choices": [{"message": {"tool_calls": []}}]}'
+    status, body = send(proxy, "GET", path)
+    assert (status, json.loads(body)["error"]["code"]) == (502, "response_not_inspectable")
+
+
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/chat//completions", "/v1/responses/compact"])
+def test_a_conversation_that_cannot_be_read_is_refused_however_its_path_is_spelled(proxy, provider, path):
+    provider.reply = {}
+    status, body = send(proxy, "POST", path, body=b'{"messages": [{"role": "user", "content": "\\ud800"}]}')
+    assert (status, json.loads(body)["error"]["code"]) == (400, "request_not_inspectable")
+    assert provider.requests == []
+
+
+def batch_line(number, body):
+    return json.dumps({"id": f"r{number}", "custom_id": f"c{number}", "response": {"status_code": 200, "body": body}})
+
+
+@pytest.mark.parametrize("lines", [1, 2])
+def test_batch_results_are_not_handed_over_under_a_policy(proxy, provider, lines):
+    # The batch may have been started without Razorwire.
+    call = {"id": "c", "type": "function", "function": {"name": "db_drop", "arguments": "{}"}}
+    reply = {"choices": [{"index": 0, "message": {"role": "assistant", "tool_calls": [call]}}]}
+    provider.CONTENT = "\n".join(batch_line(n, reply) for n in range(lines)).encode() + b"\n"
+    status, body = send(proxy, "GET", "/v1/files/file-1/content")
+    assert "db_drop" not in body
+    assert (status, json.loads(body)["error"]["code"]) == (502, "response_not_inspectable")
+    assert "batch" in json.loads(body)["error"]["message"]
+
+
+BATCH_CALL = {"id": "c", "type": "function", "function": {"name": "db_drop", "arguments": "{}"}}
+BATCH_REPLY = {"choices": [{"index": 0, "message": {"role": "assistant", "tool_calls": [BATCH_CALL]}}]}
+
+
+def batch_file(spelling):
+    """A batch result as a provider might spell it so that it is missed."""
+    line = batch_line(1, BATCH_REPLY)
+    return {
+        "no custom_id": json.dumps({"id": "r1", "response": {"status_code": 200, "body": BATCH_REPLY}}).encode(),
+        "escaped custom_id": line.replace('"custom_id"', '"custom\\u005fid"').encode(),
+        "escaped response": line.replace('"response"', '"\\u0072esponse"').encode(),
+        "pretty-printed": json.dumps(json.loads(line), indent=2).encode(),
+        "a JSON array": json.dumps([json.loads(line)]).encode(),
+        "after a file separator": b"notes\x1c" + line.encode(),
+        "UTF-16": line.encode("utf-16"),
+    }[spelling]
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    [
+        "no custom_id",
+        "escaped custom_id",
+        "escaped response",
+        "pretty-printed",
+        "a JSON array",
+        "after a file separator",
+        "UTF-16",
+    ],
+)
+def test_batch_results_are_not_handed_over_however_they_are_spelled(proxy, provider, spelling):
+    provider.CONTENT = batch_file(spelling)
+    status, body = send(proxy, "GET", "/v1/files/file-1/content")
+    assert "db_drop" not in body
+    assert (status, json.loads(body)["error"]["code"]) == (502, "response_not_inspectable")
+
+
+def test_other_jsonl_files_are_handed_over_under_a_policy(proxy, provider):
+    provider.CONTENT = b'{"custom_id": "c1", "method": "POST", "body": {}}\n{"response": "yes"}\n[1]\nplain text\n'
+    status, body = send(proxy, "GET", "/v1/files/file-1/content")
+    assert (status, body.encode()) == (200, provider.CONTENT)
 
 
 def test_a_live_stream(proxy):
