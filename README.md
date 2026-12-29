@@ -589,6 +589,12 @@ terminal control codes. Keys are never logged.
   API's `previous_response_id`, only the turns sent in the request are counted.
 - **OpenAI-compatible payloads only.** Chat Completions and the Responses API
   function and custom tool calls. Tools the provider runs itself are not checked.
+- **Only known endpoints under an enforced policy.** Chat completions,
+  responses, embeddings, moderations, models, files, images and audio are
+  forwarded. Anything else, such as Assistants, Realtime, batches or vector
+  stores, gets 403 `endpoint_not_checked`.
+  [SECURITY.md](SECURITY.md#endpoints-under-an-enforced-policy) has the full
+  list and how to ask for more.
 - **Only traffic through the proxy is protected.** An agent that can reach the
   provider directly bypasses it. Keeping the provider key in
   `UPSTREAM_API_KEY` means the agent has no key to do that with.

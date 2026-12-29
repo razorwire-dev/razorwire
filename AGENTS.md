@@ -166,9 +166,21 @@ unpack compressed bodies, and follow redirects. So under enforcement, in
   Error replies stay plain JSON, as clients read them.
 - A successful reply that is not readable JSON is refused, whatever its
   label. So is a compressed reply, and a redirect (3xx with `Location`).
-- `proxy::raw_reply_path` exempts endpoints whose replies clients read as
-  raw bytes or text, never as a model's reply: paths ending in `/content`,
-  `/audio/speech`, `/audio/transcriptions` and `/audio/translations`.
+- `proxy::ENDPOINTS` lists every endpoint that is forwarded, by method and
+  exact path after one of `proxy::BASES`. Anything else is refused before it
+  is sent on. Before adding one, find out what its reply can hold: no tool
+  call that `openai::inspect_response` would miss, and no key that works
+  without Razorwire. Add it to the table in `SECURITY.md` too; a test
+  compares them. Paths are never matched by how they end: many unknown ones
+  end like a known one.
+- `Endpoint::Raw` marks endpoints whose replies clients read as raw bytes or
+  text, never as a model's reply: file content, speech and transcripts. A
+  file that holds batch results is refused (`proxy::holds_batch_replies`):
+  any JSON value, or line, whose `response` is an object, read as the
+  agent's client may read it (escaped keys, pretty-printed, Python's line
+  breaks, UTF-16 and UTF-32). A `custom_id` is not needed.
+- `proxy::is_assistants_path` only picks the message an Assistants API
+  request is refused with.
 
 ### Loop guard
 
@@ -386,8 +398,12 @@ Unicode direction marks are escaped as `\uXXXX` in every line.
   `previous_response_id`, only the turns in the request are counted. In
   shadow mode nothing is blocked, so `run.blocked` stays 0.
 - **Coverage.** Only OpenAI-compatible payloads are understood. Tools the
-  provider runs itself (web search, code interpreter) and the Responses API's
-  computer and shell calls are not checked.
+  provider runs itself (web search, code interpreter) are not checked. In a
+  Responses API reply, `openai.rs` lists the item types known to be harmless;
+  any other item is checked as a tool named after its type, so a new harmless
+  type has to be added to the list or `default: deny` blocks it. Endpoints
+  not in `proxy::ENDPOINTS` are refused under an enforced policy; in shadow
+  mode they are forwarded and may hold calls that are not logged.
 - **Approvals hold the whole response.** Waiting calls live in memory; a
   restart drops them and the waiting request fails. Parked calls survive.
 - **Rollback trusts reported results.** An undo built from `result` uses
@@ -565,6 +581,21 @@ passed on unreadable bodies not labelled JSON, while the OpenAI SDKs read
 a stream whenever one was asked for, parse any successful reply, and
 follow redirects. Now the request decides, and unreadable, compressed and
 redirected replies are refused (see Streamed replies).
+
+v0.1.5 (not released yet) is a security fix. Under enforcement 0.1.4 passed
+on MCP approval requests and Responses API items of a kind it did not know,
+and forwarded every endpoint, among them ones whose tool calls it never
+checked (Assistants, batches, conversations) and ones that give the agent a
+key of its own (Realtime). For the release notes: under an enforced policy
+only the endpoints listed in `SECURITY.md` are forwarded and the rest get 403
+`endpoint_not_checked`. That stops vector stores, containers, uploads,
+fine-tuning and Anthropic's `/v1/messages`, among others, and any base path
+not listed there, which now belongs in `UPSTREAM_URL`. A file with batch
+results is refused too, however the provider spells it, and so is any file
+with a JSON line whose `response` is an object. Unknown items are checked as tools named after their
+type, and the `args` of `shell`, `local_shell`, `apply_patch` and `computer`
+calls no longer have `type`, `id`, `call_id` and `status`. A deny rule that
+tests for one with `has()` silently stops matching, so say that plainly.
 
 The proxy is also on crates.io (`cargo install razorwire`): 0.1.0, 0.1.2
 (2026-11-25) and 0.1.3 (2026-11-26); 0.1.1 was skipped there, as it only

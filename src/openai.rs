@@ -54,13 +54,12 @@ impl History {
 
         for item in array(request, "input") {
             match item["type"].as_str() {
-                Some("function_call") => {
-                    let tool = named(&item["name"]);
-                    history.add(tool.as_deref(), parse_arguments(&item["arguments"]));
-                }
-                Some("custom_tool_call") => {
-                    let tool = named(&item["name"]);
-                    history.add(tool.as_deref(), item["input"].clone());
+                // Read the same way as in a reply. The input also holds
+                // items that are never in one, so only calls are counted.
+                Some(kind) if kind.ends_with("_call") || kind == "mcp_approval_request" => {
+                    if let Some((tool, arguments)) = responses_call_parts(item) {
+                        history.add(tool.as_deref(), arguments);
+                    }
                 }
                 Some("message") | None if item["role"] == "assistant" => {
                     history.blocked += block_notes(&item["content"]);
@@ -552,6 +551,85 @@ fn visit_chat_completion(response: &mut Value, visitor: &mut dyn Visitor) {
     }
 }
 
+/// Output items of a Responses API reply that ask nothing of the agent's
+/// side: text, reasoning, notices, tool definitions, and results.
+const NOT_CALLS: [&str; 20] = [
+    "message",
+    "reasoning",
+    "compaction",
+    "reasoning_deadline",
+    "current_time_reminder",
+    "configuration_update",
+    "additional_tools",
+    "mcp_list_tools",
+    "mcp_approval_response",
+    "function_call_output",
+    "custom_tool_call_output",
+    "computer_call_output",
+    "shell_call_output",
+    "local_shell_call_output",
+    "apply_patch_call_output",
+    "tool_search_output",
+    "clock_call_output",
+    "program_output",
+    "video_read_call_output",
+    "video_metadata_call_output",
+];
+
+/// Calls the provider carries out itself. They have already happened, so
+/// there is nothing to block, and they are left alone.
+const PROVIDER_RUN_CALLS: [&str; 7] = [
+    "web_search_call",
+    "file_search_call",
+    "code_interpreter_call",
+    "image_generation_call",
+    "mcp_call",
+    "clock_call",
+    "program",
+];
+
+/// Calls that either side may carry out. The item's `execution` says which.
+const EITHER_SIDE_CALLS: [&str; 3] = ["tool_search_call", "video_read_call", "video_metadata_call"];
+
+/// Bookkeeping fields of an output item, left out of the arguments of calls
+/// named after their item type, so that the same call twice reads the same.
+const ITEM_BOOKKEEPING: [&str; 4] = ["type", "id", "call_id", "status"];
+
+/// Name and decoded arguments of a Responses API output item that asks the
+/// agent's side to act, or `None` for one that does not.
+///
+/// Function and custom tool calls carry their tool's name, and an MCP
+/// approval request the name of the MCP tool waiting to run. Every other
+/// item is a call to a tool named after its type (`shell_call` is `shell`)
+/// unless it is listed above as something else. The lists name what is
+/// harmless, not what is a call, so a new kind of call cannot slip past the
+/// policy: `default: deny` and `tool: "*"` cover it. An item with no type
+/// has no name, which the policy blocks, unless it is a plain message.
+fn responses_call_parts(item: &Value) -> Option<(Option<String>, Value)> {
+    let Some(kind) = item["type"].as_str() else {
+        let is_message = item.get("type").is_none() && item["role"] == "assistant";
+        return (!is_message).then(|| (None, item.clone()));
+    };
+    match kind {
+        "function_call" | "mcp_approval_request" => {
+            Some((named(&item["name"]), parse_arguments(&item["arguments"])))
+        }
+        "custom_tool_call" => Some((named(&item["name"]), item["input"].clone())),
+        kind if NOT_CALLS.contains(&kind) || PROVIDER_RUN_CALLS.contains(&kind) => None,
+        kind if EITHER_SIDE_CALLS.contains(&kind) && item["execution"] == "server" => None,
+        kind => {
+            let tool = kind.strip_suffix("_call").unwrap_or(kind);
+            let mut arguments = item.clone();
+            if let Some(fields) = arguments.as_object_mut() {
+                for key in ITEM_BOOKKEEPING {
+                    fields.remove(key);
+                }
+            }
+            Some(((!tool.is_empty()).then(|| tool.to_owned()), arguments))
+        }
+    }
+}
+
 fn visit_responses_api(response: &mut Value, visitor: &mut dyn Visitor) {
     let Some(output) = response.get_mut("output").and_then(Value::as_array_mut) else {
         return;
@@ -559,20 +637,15 @@ fn visit_responses_api(response: &mut Value, visitor: &mut dyn Visitor) {
 
     let mut removed = 0;
     for item in output.iter_mut() {
-        let (tool, arguments) = match item["type"].as_str() {
-            Some("function_call") => (named(&item["name"]), parse_arguments(&item["arguments"])),
-            Some("custom_tool_call") => (named(&item["name"]), item["input"].clone()),
-            // Built-in tools that the agent's own client carries out: a file
-            // edit, a shell command, a mouse or keyboard action. They are
-            // checked as tools named after their type (apply_patch, shell,
-            // local_shell, computer), with the whole item as the arguments,
-            // so `default: deny` and `tool: "*"` rules cover them too.
-            Some(
-                kind @ ("apply_patch_call" | "shell_call" | "local_shell_call" | "computer_call"),
-            ) => (kind.strip_suffix("_call").map(str::to_owned), item.clone()),
-            _ => continue,
+        let Some((tool, arguments)) = responses_call_parts(item) else {
+            continue;
         };
-        let note = visitor.call("responses", &item["call_id"], tool.as_deref(), &arguments);
+        // An MCP approval request has no call id: the agent answers its id.
+        let call_id = match &item["call_id"] {
+            Value::Null => &item["id"],
+            call_id => call_id,
+        };
+        let note = visitor.call("responses", call_id, tool.as_deref(), &arguments);
         if let Some(note) = note {
             removed += 1;
             *item = json!({
@@ -1288,6 +1361,141 @@ mod tests {
         assert_eq!(
             inspect(&mut response, Some(&example_policy()), "").blocked,
             0
+        );
+    }
+
+    fn deny_all_but_reads() -> Policy {
+        Policy::parse("version: 1\nmode: enforce\ndefault: deny\nrules:\n  - id: reads\n    match:\n      tool: read_file\n    action: allow\n")
+            .expect("policy should parse")
+    }
+
+    #[test]
+    fn an_mcp_approval_request_is_checked_as_the_tool_it_asks_for() {
+        let request = |id: &str, tool: &str, arguments: &str| {
+            json!({ "type": "mcp_approval_request", "id": id, "server_label": "ops",
+                    "name": tool, "arguments": arguments })
+        };
+        let mut response = json!({ "output": [
+            request("mcpr_1", "db_drop", "{\"database\":\"production\"}"),
+            request("mcpr_2", "db_drop", "{\"database\":\"staging\"}"),
+            request("mcpr_3", "", "{}"),
+        ] });
+        // The example policy allows by default, so this is its db_drop rule.
+        let inspection = inspect(&mut response, Some(&example_policy()), "");
+        assert_eq!(inspection.blocked, 2);
+        assert_eq!(inspection.events[0]["tool"], "db_drop");
+        assert_eq!(inspection.events[0]["arguments"]["database"], "production");
+        // It has no call id: the agent's approval answers its own id.
+        assert_eq!(inspection.events[0]["call_id"], "mcpr_1");
+        assert_eq!(response["output"][0]["type"], "message");
+        assert_eq!(response["output"][1]["type"], "mcp_approval_request");
+        assert_eq!(response["output"][2]["type"], "message");
+
+        let mut response = json!({ "output": [
+            request("mcpr_1", "db_drop", "{}"),
+            request("mcpr_2", "read_file", "{}"),
+        ] });
+        let inspection = inspect(&mut response, Some(&deny_all_but_reads()), "");
+        assert_eq!(inspection.blocked, 1);
+        assert_eq!(response["output"][1]["type"], "mcp_approval_request");
+    }
+
+    #[test]
+    fn an_output_item_of_an_unknown_kind_is_checked_as_a_call() {
+        let items = json!([
+            { "type": "teleport_call", "id": "t1", "call_id": "c1", "destination": "mars" },
+            { "type": "teleport_request", "id": "t2", "destination": "mars" },
+            { "type": "tool_search_call", "id": "t3", "call_id": "c3", "execution": "client", "arguments": {} },
+            { "type": "video_read_call", "id": "t4", "call_id": "c4" },
+            { "type": "_call", "call_id": "c5" },
+            { "type": 7, "call_id": "c6" },
+            { "call_id": "c7", "name": "db_drop", "arguments": "{}" },
+            "not even an object"
+        ]);
+        let mut response = json!({ "output": items });
+        let inspection = inspect(&mut response, Some(&deny_all_but_reads()), "");
+        assert_eq!(inspection.blocked, 8);
+        let tools: Vec<&Value> = inspection.events.iter().map(|e| &e["tool"]).collect();
+        assert_eq!(
+            json!(tools),
+            json!([
+                "teleport",
+                "teleport_request",
+                "tool_search",
+                "video_read",
+                null,
+                null,
+                null,
+                null
+            ])
+        );
+        assert_eq!(
+            inspection.events[0]["arguments"],
+            json!({ "destination": "mars" })
+        );
+        for item in response["output"].as_array().unwrap() {
+            assert_eq!(item["type"], "message");
+        }
+
+        // Under default: allow a named one passes; one with no name never does.
+        let mut response = json!({ "output": items });
+        assert_eq!(
+            inspect(&mut response, Some(&example_policy()), "").blocked,
+            4
+        );
+    }
+
+    #[test]
+    fn output_items_that_ask_nothing_of_the_agent_are_left_alone() {
+        let mut items: Vec<Value> = NOT_CALLS
+            .iter()
+            .chain(&PROVIDER_RUN_CALLS)
+            .map(|kind| json!({ "type": kind, "id": "x" }))
+            .collect();
+        for kind in ["tool_search_call", "video_read_call", "video_metadata_call"] {
+            items.push(json!({ "type": kind, "id": "x", "execution": "server" }));
+        }
+        items.push(json!({ "role": "assistant", "content": "no type, as some providers send it" }));
+        let mut response = json!({ "output": items });
+        let before = response.clone();
+
+        let inspection = inspect(&mut response, Some(&deny_all_but_reads()), "");
+
+        assert_eq!(inspection.blocked, 0);
+        assert!(inspection.events.is_empty(), "{:?}", inspection.events);
+        assert_eq!(response, before);
+    }
+
+    #[test]
+    fn history_counts_calls_named_after_their_item_type() {
+        let shell = |id: &str| json!({ "type": "shell_call", "id": id, "call_id": id, "status": "completed", "action": { "commands": ["make"] } });
+        let request = json!({ "input": [
+            { "role": "user", "content": "go" },
+            shell("a"),
+            { "type": "shell_call_output", "call_id": "a", "output": [] },
+            shell("b"),
+            { "type": "web_search_call", "id": "w", "status": "completed" },
+            { "type": "item_reference", "id": "r" },
+        ] });
+        let history = History::from_request(&request);
+        let arguments = json!({ "action": { "commands": ["make"] } });
+        assert_eq!(history.at(Some("shell"), &arguments), counts(2, 2, 2, 2, 0));
+
+        // So the loop guard stops a shell command repeated a third time.
+        let mut response = json!({ "output": [shell("c")] });
+        let agent = "bot";
+        let inspection = inspect_response(&mut response, Some(&example_policy()), agent, &history);
+        assert_eq!(inspection.blocked, 1);
+
+        let request = json!({ "input": [
+            { "type": "mcp_approval_request", "id": "m", "name": "db_drop", "arguments": "{}" },
+            { "type": "mcp_approval_response", "approval_request_id": "m", "approve": true },
+            { "type": "mcp_call", "id": "n", "name": "db_drop", "arguments": "{}" },
+        ] });
+        let history = History::from_request(&request);
+        assert_eq!(
+            history.at(Some("db_drop"), &json!({})),
+            counts(1, 1, 1, 1, 0)
         );
     }
 

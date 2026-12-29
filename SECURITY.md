@@ -20,6 +20,7 @@ and to make tampering visible.
 | Text from the model tries to trick the operator's terminal | Control characters and Unicode direction marks are escaped in log lines and in `razorwire approvals`. Reasons typed by an approver are cleaned the same way. |
 | A reply that carries one tool for the check and another for the client | A chat tool call is read by its `type`, as OpenAI's SDKs read it. One that carries both a `function` and a `custom` object, or a type that does not match its object, has no name and is blocked. |
 | A request the check cannot read | Under enforcement, a chat or responses request that is not valid JSON is refused, since the run's counts (loop guard, budget, three strikes) come from it. |
+| An endpoint hands the agent an unchecked tool call, or a key that goes around the proxy | Under enforcement, only [the endpoints listed below](#endpoints-under-an-enforced-policy) are forwarded. Anything else is refused with 403 `endpoint_not_checked` and logged, before it reaches the provider. |
 | Many machines at once | At most 1,024 connections (`MAX_CONNECTIONS`), 256 from one address (`MAX_CONNECTIONS_PER_IP`). A connection that sends nothing, or is slow to send its headers, is closed after 15 seconds. With agent keys, one agent may have 128 requests in flight and start 600 a minute; past that it gets 429 and the connection is closed. A request body is read only after the key is checked and a slot is free, and at most 256 MB of bodies are held at once. |
 | A flood of requests | Request bodies are capped at 32 MB (16 KB on the admin API), and so are replies other than file and audio content. A streamed reply with more than 4,096 tool calls cannot be checked and is refused. At most 512 requests run at once; more get 503. At most 256 calls wait for approval at once. Failed key checks are logged at most 20 times a minute. A provider that goes silent for 10 minutes is given up on. |
 | The admin key crosses a network in the clear | The admin commands refuse a plain-http `RAZORWIRE_URL` unless it points at this machine. With `TLS_CERT` and `TLS_KEY`, Razorwire serves https itself (TLS 1.2 or later). A slow TLS handshake is cut off after 10 seconds, and at most 256 run at once. |
@@ -35,6 +36,65 @@ and to make tampering visible.
 | A flood of held or blocked calls floods the alert channel | At most 20 alerts go out a minute. The rest are counted, logged as `alerts_dropped`, and summed up in one message. The queue holds 256 and never makes a request wait; a full queue drops and counts. A receiver that is down is tried 3 times, then `alert_failed` is logged. |
 | Someone forges an alert | JSON alerts can be signed with `ALERT_KEY`, the same way as requests to the executor. Slack, Discord and ntfy cannot check a signature, and `ALERT_KEY` is refused with them rather than silently ignored. |
 | A revoked person keeps approving | `razorwire revoke-key` removes the key and reloads the running proxy when it can, and says so plainly when it cannot. |
+
+## Endpoints under an enforced policy
+
+With `mode: enforce`, these are forwarded and nothing else:
+
+| Path | Methods | The reply |
+|---|---|---|
+| `/chat/completions` | POST | Checked |
+| `/chat/completions/{id}` | GET, POST, DELETE | Checked |
+| `/completions` | POST | Checked |
+| `/responses` | POST | Checked |
+| `/responses/compact` | POST | Checked |
+| `/responses/input_tokens` | POST | Checked |
+| `/responses/{id}` | GET, DELETE | Checked |
+| `/responses/{id}/cancel` | POST | Checked |
+| `/embeddings` | POST | Checked |
+| `/moderations` | POST | Checked |
+| `/models` | GET | Checked |
+| `/models/{model}` | GET | Checked |
+| `/files` | GET, POST | Checked |
+| `/files/{id}` | GET, DELETE | Checked |
+| `/files/{id}/content` | GET | Raw bytes. Refused if it holds batch results |
+| `/images/generations` | POST | Checked |
+| `/images/edits` | POST | Checked |
+| `/images/variations` | POST | Checked |
+| `/audio/speech` | POST | Raw bytes |
+| `/audio/transcriptions` | POST | Raw bytes or text |
+| `/audio/translations` | POST | Raw bytes or text |
+
+"Checked" means the reply must be readable, and a tool call in it goes
+through the policy. OPTIONS, which a browser sends first, is forwarded for
+the same paths. Each path may follow `/v1`, `/openai`, `/openai/v1`,
+`/api/v1`, `/inference/v1`, `/v1beta/openai`, `/deployments/{id}` or
+`/openai/deployments/{id}`, or stand alone. If your provider's paths start
+some other way, put that part in `UPSTREAM_URL`.
+
+Everything else gets 403 `endpoint_not_checked`. That includes:
+
+- Realtime, live and ChatKit sessions, which give the agent a key that works
+  without Razorwire, and the organization endpoints, which can create one.
+- Batches, Assistants (`/threads`), conversations, agents, evals, the lists of
+  stored chat completions and of a response's input items, and other
+  providers' own formats such as Anthropic's `/v1/messages`. Tool calls in
+  their replies are not checked.
+- Vector stores, containers, uploads, fine-tuning, videos, skills and
+  deleting a model. Nobody has gone through these yet.
+- A known path that is not written plainly: with `.` or `..` in it, an
+  escaped slash, or an escape in a fixed part such as `/v1/%63hat`.
+
+With no policy, or in `mode: shadow`, every endpoint is forwarded, and tool
+calls in the replies of the refused ones above may not be logged. So a quiet
+shadow log does not show that an agent uses none of them.
+
+**To have an endpoint added**, open an issue on the repository with its path,
+its method, and what the agent uses it for. That is not a security problem,
+so it can be public. It is added once its reply is known to hold no tool
+calls and no keys, or once Razorwire can check the ones it holds. There is
+no setting that lets an unknown endpoint through; an agent that needs one
+now has to run without an enforced policy.
 
 ## What it does not protect against
 
@@ -80,10 +140,30 @@ and to make tampering visible.
   before approving.
 - **Tool calls that never pass through it.** Tools the agent runs without
   asking the model, and tools the provider runs itself (web search, code
-  interpreter, remote MCP), are not checked. The Responses API's built-in
-  tools that the agent's own client carries out are checked as tools named
-  `apply_patch`, `shell`, `local_shell` and `computer`, with the whole
-  item as `args`; under `default: allow` they pass unless a rule matches.
+  interpreter, remote MCP that needs no approval), are not checked. The
+  Responses API's built-in tools that the agent's own client carries out are
+  checked as tools named after their type, such as `apply_patch`, `shell`,
+  `local_shell` and `computer`, with the item's own fields as `args`. So is
+  any kind of output item Razorwire does not know. An MCP approval request is
+  checked as the MCP tool it asks for. Under `default: allow` all of these
+  pass unless a rule matches. `args` leaves out the item's `type`, `id`,
+  `call_id` and `status`, which 0.1.4 still included for the four tools named
+  above. Do not use them in a rule for such a call: comparing one is an error,
+  which blocks the call, but `has(args.status)` is just false, so a deny rule
+  that depends on it no longer matches.
+- **What is inside a file.** A file's content is passed on as it is, apart
+  from batch results, which are refused. They are looked for the ways an
+  agent's client may read the file: as JSON values however they are laid
+  out, line by line at every break Python's `splitlines` knows, and as
+  UTF-16 or UTF-32 where Python's `json.loads` would take it so. Any value
+  whose `response` is an object counts, with or without a `custom_id`, and
+  so does a line or a file that looks like JSON, cannot be read here, and
+  has a `"response"` key once `\u` escapes are undone. Other files of that
+  shape are refused too. Batch results the provider sends compressed, or
+  redirects the agent to, are not recognised.
+- **What an agent does with the endpoints themselves.** The policy decides
+  on tool calls. An agent may still upload, read and delete files, or delete
+  stored replies, at the endpoints listed above.
 - **An agent that can still reach the provider.** Holding the provider key
   stops an agent from using it, but the network should also stop the agent's
   machine from reaching the provider at all.

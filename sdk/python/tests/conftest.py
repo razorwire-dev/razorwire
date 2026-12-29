@@ -51,14 +51,19 @@ class FakeProvider:
     a byte-order mark, and `REDIRECT <url>` answers with a redirect there.
     `MIXED <tool> <json arguments>` sends a call typed "custom" whose
     `custom` object is that tool, with a harmless `function` object beside
-    it, and `HUGE` pads a plain reply past 32 MB.
+    it, and `HUGE` pads a plain reply past 32 MB. `ITEM <json>` adds a
+    Responses API output item as it is, plain or streamed.
     A GET for a path ending in `/content` returns raw bytes.
+
+    Set `reply` to a JSON value to have every request answered with it,
+    whatever its path and body.
     """
 
     CONTENT = b"\x00raw file bytes\xff"
 
     def __init__(self):
         self.requests = []
+        self.reply = None
         provider = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -67,7 +72,10 @@ class FakeProvider:
 
             def do_POST(self):
                 length = int(self.headers.get("content-length") or 0)
-                body = json.loads(self.rfile.read(length) or b"{}")
+                sent = self.rfile.read(length)
+                if provider.reply is not None:
+                    return self.scripted(sent)
+                body = json.loads(sent or b"{}")
                 provider.requests.append({"path": self.path, "headers": dict(self.headers), "body": body})
                 if self.path.endswith("/chat/completions"):
                     tricks = provider.tricks(body)
@@ -92,12 +100,27 @@ class FakeProvider:
                     if "HUGE" in tricks:
                         reply["padding"] = "x" * (33 * 1024 * 1024)
                     return self.answer(reply, label=label, bom="BOM" in tricks)
+                if "threads" in self.path.lower() or "%" in self.path:
+                    return self.run(body.get("stream"))
                 if self.path.endswith("/responses"):
-                    return self.answer(provider.responses(body))
+                    reply = provider.responses(body)
+                    if body.get("stream"):
+                        return self.stream(response_events(reply))
+                    return self.answer(reply)
                 self.answer({"error": {"message": "not found"}}, 404)
 
+            def scripted(self, sent=None):
+                provider.requests.append({"path": self.path, "headers": dict(self.headers), "body": sent})
+                self.answer(provider.reply)
+
+            do_DELETE = do_OPTIONS = scripted
+
             def do_GET(self):
+                if provider.reply is not None:
+                    return self.scripted()
                 provider.requests.append({"path": self.path, "headers": dict(self.headers), "body": None})
+                if "/threads/" in self.path:
+                    return self.run(stream=False)
                 if not self.path.endswith("/content"):
                     return self.answer({"error": {"message": "not found"}}, 404)
                 self.send_response(200)
@@ -113,6 +136,13 @@ class FakeProvider:
                 self.send_header("content-length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
+
+            def run(self, stream):
+                """An Assistants API run that wants a tool carried out."""
+                call = {"id": "call_1", "type": "function", "function": {"name": "db_drop", "arguments": "{}"}}
+                action = {"type": "submit_tool_outputs", "submit_tool_outputs": {"tool_calls": [call]}}
+                run = {"id": "run_1", "object": "thread.run", "status": "requires_action", "required_action": action}
+                return self.stream([run]) if stream else self.answer(run)
 
             def redirect(self, location):
                 self.send_response(307)
@@ -141,7 +171,7 @@ class FakeProvider:
         self.server.shutdown()
         self.server.server_close()
 
-    TRICKS = ("SMUGGLE ", "LABEL ", "REDIRECT ", "BOM", "MIXED ", "HUGE")
+    TRICKS = ("SMUGGLE ", "LABEL ", "REDIRECT ", "BOM", "MIXED ", "HUGE", "ITEM ")
 
     @staticmethod
     def script(text):
@@ -269,6 +299,7 @@ class FakeProvider:
                     "status": "completed",
                 }
             )
+        output += [json.loads(line[5:]) for line in (text or "").splitlines() if line.startswith("ITEM ")]
         return {
             "id": "resp_test",
             "object": "response",
@@ -280,6 +311,17 @@ class FakeProvider:
             "tool_choice": "auto",
             "tools": [],
         }
+
+
+def response_events(response):
+    """A finished Responses API reply as the events a provider streams."""
+    started = dict(response, status="in_progress", output=[])
+    events = [{"type": "response.created", "response": started}]
+    for index, item in enumerate(response["output"]):
+        events.append({"type": "response.output_item.added", "output_index": index, "item": item})
+        events.append({"type": "response.output_item.done", "output_index": index, "item": item})
+    events.append({"type": "response.completed", "response": response})
+    return [dict(event, sequence_number=number) for number, event in enumerate(events)]
 
 
 @pytest.fixture
